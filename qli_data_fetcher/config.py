@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MAX_LAVA_WORKERS = 8
 
 
 def _bool(value: str | None, default: bool = True) -> bool:
@@ -60,7 +61,10 @@ class Settings:
             mysql_user=os.getenv("DB_USER", "").strip(),
             mysql_password=os.getenv("DB_PASSWORD", ""),
             mysql_database=os.getenv("DB_NAME", "apt_qli").strip(),
-            lava_workers=max(1, int(os.getenv("MAX_WORKERS_LAVA", "3"))),
+            lava_workers=min(
+                MAX_LAVA_WORKERS,
+                max(1, int(os.getenv("MAX_WORKERS_LAVA", "8"))),
+            ),
             expected_master_distros=_csv(os.getenv(
                 "EXPECTED_DISTROS_MASTER",
                 "nodistro,qcom-distro,qcom-distro_linux-qcom-6.18",

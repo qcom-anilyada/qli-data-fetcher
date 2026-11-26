@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from statistics import median
+from time import perf_counter
 
 from .config import Settings
 from .github import GitHubClient, IncompleteRunError, make_pr_record, make_run_record
@@ -158,6 +161,8 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                               "candidate_jobs": len(candidate_ids - direct_ids)}
 
         jobs: dict[int, JobData] = {}
+        job_fetch_seconds: dict[int, float] = {}
+        lava_rpc_metrics = {}
         with _node(output, run_trace, "N5_parallel_LAVA_XMLRPC_enrichment", run_id) as node:
             if job_ids:
                 try:
@@ -167,21 +172,31 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                     output.failure(run_id, workflow_file, "lava_credentials_missing", "N5_parallel_LAVA_XMLRPC_enrichment", str(exc))
                 if lava:
                     with ThreadPoolExecutor(max_workers=settings.lava_workers) as pool:
-                        futures = {pool.submit(lava.fetch_job, jid): jid for jid in job_ids}
+                        futures = {
+                            pool.submit(_fetch_job_timed, lava, jid): jid
+                            for jid in job_ids
+                        }
                         for future in as_completed(futures):
                             jid = futures[future]
                             try:
-                                jobs[jid] = future.result()
+                                job, error, elapsed = future.result()
+                                job_fetch_seconds[jid] = elapsed
+                                if error:
+                                    raise error
+                                jobs[jid] = job
                             except Exception as exc:
                                 jobs[jid] = JobData(job_id=jid, error=str(exc), candidate_only=jid not in direct_ids)
                                 output.failure(run_id, workflow_file, "lava_job_api_error",
                                                "N5_parallel_LAVA_XMLRPC_enrichment", str(exc), job_id=jid)
+                    lava_rpc_metrics = lava.metrics_snapshot()
                 else:
                     for jid in job_ids:
                         jobs[jid] = JobData(job_id=jid, error="LAVA credentials missing", candidate_only=jid not in direct_ids)
             node["counts"] = {"requested_jobs": len(job_ids),
                               "successful_jobs": sum(not j.error for j in jobs.values()),
-                              "failed_jobs": sum(bool(j.error) for j in jobs.values())}
+                              "failed_jobs": sum(bool(j.error) for j in jobs.values()),
+                              **_duration_summary(job_fetch_seconds)}
+            node["lava_rpc"] = lava_rpc_metrics
 
         with _node(output, run_trace, "N6_resolve_matrix_cell_identifiers", run_id) as node:
             resolved = _resolve_cells(distros, jobs)
@@ -256,6 +271,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
             continue
 
         qt_payloads = {}
+        log_fetch_seconds: dict[int, float] = {}
         with _node(output, run_trace, "N8_fetch_Qt_logs", run_id) as node:
             if used_jobs:
                 lava = LavaClient(settings)
@@ -271,22 +287,30 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                         if not job or job.error:
                             qt_payloads[jid] = error_log_payload(job.status if job else None,
                                                                  job.error if job else "LAVA metadata unavailable")
+                            log_fetch_seconds[jid] = 0.0
                             continue
                         if job.status not in {"complete", "incomplete"}:
                             qt_payloads[jid] = build_log_rows(jid, job, sorted(names_by_job.get(jid, set())), "")
+                            log_fetch_seconds[jid] = 0.0
                             continue
-                        futures[pool.submit(_fetch_and_build_qt, lava, jid, job,
+                        futures[pool.submit(_fetch_and_build_qt_timed, lava, jid, job,
                                             sorted(names_by_job.get(jid, set())))] = jid
                     for future in as_completed(futures):
                         jid = futures[future]
                         try:
-                            qt_payloads[jid] = future.result()
+                            payload, error, elapsed = future.result()
+                            log_fetch_seconds[jid] = elapsed
+                            if error:
+                                raise error
+                            qt_payloads[jid] = payload
                         except Exception as exc:
+                            log_fetch_seconds.setdefault(jid, 0.0)
                             qt_payloads[jid] = error_log_payload(jobs[jid].status, exc)
                             output.failure(run_id, workflow_file, "qt_log_fetch_error", "N8_fetch_Qt_logs",
                                            str(exc), job_id=jid)
             node["counts"] = {"jobs": len(qt_payloads),
-                              "errors": sum(p.get("fetch_status") == "error" for p in qt_payloads.values())}
+                              "errors": sum(p.get("fetch_status") == "error" for p in qt_payloads.values()),
+                              **_duration_summary(log_fetch_seconds)}
 
         already_ingested = False
         try:
@@ -336,6 +360,42 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
 def _fetch_and_build_qt(lava: LavaClient, job_id: int, job: JobData, testcases: list[str]) -> dict:
     text = lava.fetch_log(job_id)
     return build_log_rows(job_id, job, testcases, text)
+
+
+def _fetch_job_timed(lava: LavaClient, job_id: int) -> tuple[JobData | None, Exception | None, float]:
+    started = perf_counter()
+    try:
+        return lava.fetch_job(job_id), None, perf_counter() - started
+    except Exception as exc:
+        return None, exc, perf_counter() - started
+
+
+def _fetch_and_build_qt_timed(
+    lava: LavaClient, job_id: int, job: JobData, testcases: list[str],
+) -> tuple[dict | None, Exception | None, float]:
+    started = perf_counter()
+    try:
+        return _fetch_and_build_qt(lava, job_id, job, testcases), None, perf_counter() - started
+    except Exception as exc:
+        return None, exc, perf_counter() - started
+
+
+def _duration_summary(durations: dict[int, float]) -> dict:
+    if not durations:
+        return {"timing_jobs": 0}
+    ordered = sorted(durations.items(), key=lambda row: row[1])
+    seconds = [elapsed for _, elapsed in ordered]
+    p95_index = max(0, math.ceil(len(seconds) * 0.95) - 1)
+    return {
+        "timing_jobs": len(seconds),
+        "median_seconds": round(median(seconds), 3),
+        "p95_seconds": round(seconds[p95_index], 3),
+        "max_seconds": round(seconds[-1], 3),
+        "slowest_jobs": [
+            {"job_id": job_id, "seconds": round(elapsed, 3)}
+            for job_id, elapsed in reversed(ordered[-5:])
+        ],
+    }
 
 
 def _resolve_cells(distros: list[DistroData], jobs: dict[int, JobData]) -> dict:
