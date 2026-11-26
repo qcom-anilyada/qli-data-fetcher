@@ -100,6 +100,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                 })
             continue
 
+        summary_error = None
         try:
             with _node(output, run_trace, "N3_fetch_distro_summaries", run_id) as node:
                 parsed_tables = github.summaries_for_run(raw_run, settings)
@@ -108,16 +109,33 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                                   "sources": _count_by(parsed_tables, "source")}
         except IncompleteRunError as exc:
             failed += 1
+            summary_error = str(exc)
             output.failure(run_id, workflow_file, "incomplete_distro_data", "N3_fetch_distro_summaries",
-                           str(exc), reasons=exc.reasons)
-            output.event("failed", run_id, reason="incomplete_distro_data", details=exc.reasons)
-            if args.mode == "json" or args.export_json:
-                output.write_workflow_json(run_id, {
-                    "workflow": _safe_run(raw_run), "pull_request": make_pr_record(pr),
-                    "error": str(exc), "nodes": run_trace,
-                    "qt_logs": {"status": "deferred", "raw_log_text": "<not fetched in JSON mode>"},
-                })
-            continue
+                           str(exc), reasons=exc.reasons,
+                           recovered_distros=len(exc.partial_tables))
+            output.event("partial_data" if exc.partial_tables else "failed", run_id,
+                         reason="incomplete_distro_data", details=exc.reasons,
+                         recovered_distros=len(exc.partial_tables))
+            parsed_tables = exc.partial_tables
+            if not parsed_tables or (args.mode != "json" and not args.export_json):
+                if args.mode == "json" or args.export_json:
+                    output.write_workflow_json(run_id, {
+                        "workflow": _safe_run(raw_run), "pull_request": make_pr_record(pr),
+                        "error": str(exc),
+                        "distros": [], "lava_jobs": [],
+                        "errors": [{"node": "N3_fetch_distro_summaries", "reasons": exc.reasons}],
+                        "nodes": run_trace,
+                        "qt_logs": {"status": "deferred", "raw_log_text": "<not fetched in JSON mode>"},
+                    })
+                continue
+            if run_trace:
+                run_trace[-1]["status"] = "partial"
+                run_trace[-1]["counts"] = {
+                    "distros": len(parsed_tables),
+                    "cells": sum(len(t["cells"]) for t in parsed_tables),
+                    "sources": _count_by(parsed_tables, "source"),
+                    "missing_data_reasons": exc.reasons,
+                }
         except Exception as exc:
             failed += 1
             output.failure(run_id, workflow_file, "github_fetch_error", "N3_fetch_distro_summaries", str(exc))
@@ -180,7 +198,10 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
         data = WorkflowData(
             run=make_run_record(raw_run, int(pr["number"])),
             pr=make_pr_record(pr), distros=distros, jobs=jobs,
-            errors=[{"job_id": jid, "error": job.error} for jid, job in jobs.items() if job.error],
+            errors=([{"node": "N3_fetch_distro_summaries", "error": summary_error}]
+                    if summary_error else []) +
+                   [{"job_id": jid, "error": job.error}
+                    for jid, job in jobs.items() if job.error],
             node_results=run_trace,
         )
 
@@ -201,6 +222,17 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                          cells=resolved["cells"], jobs=len(used_jobs))
         if args.mode == "json":
             processed += 1
+            continue
+
+        if summary_error:
+            with _node(output, run_trace, "N8_block_write_for_incomplete_workflow", run_id) as node:
+                node["status"] = "blocked"
+                node["counts"] = {"database_write": False, "reason": "incomplete_distro_data"}
+            output.event("failed", run_id, reason="incomplete_distro_data",
+                         database_write=False, recovered_distros=len(distros))
+            if json_filename:
+                data.node_results = run_trace
+                output.write_workflow_json(run_id, data.json())
             continue
 
         unavailable_jobs = [jid for jid in sorted(used_jobs)

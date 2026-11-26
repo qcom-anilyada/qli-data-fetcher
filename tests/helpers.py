@@ -8,7 +8,7 @@ from qli_data_fetcher.models import Cell, DistroData, JobData, SuiteData, Workfl
 
 def settings_for(path: Path) -> Settings:
     return Settings(
-        github_token="", lava_username="", lava_token="",
+        github_token="", github_auth_mode="token", lava_username="", lava_token="",
         lava_host="lava.infra.foundries.io", lava_ssl_verify=True,
         sqlite_path=path, mysql_host="", mysql_port=3306, mysql_user="",
         mysql_password="", mysql_database="apt_qli",

@@ -5,7 +5,7 @@ from typing import Any
 import yaml
 
 from .models import JobData
-from .parsing import normalize_suite_name
+from .parsing import is_lava_suite, normalize_suite_name
 
 
 def parse_entries(text: str) -> list[dict]:
@@ -88,6 +88,8 @@ def build_log_rows(job_id: int, job: JobData | dict, testcases: list[str], raw_l
             suites = slice_suite_logs(raw_log)
             if suites:
                 for suite, body in suites.items():
+                    if is_lava_suite(suite):
+                        continue
                     add(suite, suite, body, "suite_log")
             else:
                 suite = testcases[0] if testcases else "__job__"

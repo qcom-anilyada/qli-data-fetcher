@@ -23,6 +23,7 @@ def _csv(value: str | None) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class Settings:
     github_token: str
+    github_auth_mode: str
     lava_username: str
     lava_token: str
     lava_host: str
@@ -40,11 +41,15 @@ class Settings:
     @classmethod
     def load(cls, env_file: Path | None = None) -> "Settings":
         load_dotenv(env_file or PROJECT_ROOT / ".env", override=False)
+        github_auth_mode = os.getenv("GITHUB_AUTH_MODE", "token").strip().casefold()
+        if github_auth_mode not in {"token", "gh"}:
+            raise ValueError("GITHUB_AUTH_MODE must be 'token' or 'gh'")
         sqlite_path = Path(os.getenv("SQLITE_PATH", "data/qli_data_fetcher.sqlite3"))
         if not sqlite_path.is_absolute():
             sqlite_path = PROJECT_ROOT / sqlite_path
         return cls(
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            github_auth_mode=github_auth_mode,
             lava_username=os.getenv("LAVA_USERNAME", "").strip(),
             lava_token=os.getenv("LAVA_TOKEN", "").strip(),
             lava_host=os.getenv("LAVA_HOST", "lava.infra.foundries.io").strip(),
@@ -64,7 +69,7 @@ class Settings:
         )
 
     def require_github(self) -> None:
-        if not self.github_token:
+        if self.github_auth_mode == "token" and not self.github_token:
             raise RuntimeError("GITHUB_TOKEN is required; set it in QLI_DATA_FETCHER/.env")
 
     def require_lava(self) -> None:

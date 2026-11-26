@@ -12,7 +12,7 @@ import yaml
 
 from .config import Settings
 from .models import JobData, SuiteData
-from .parsing import normalize_suite_name
+from .parsing import is_lava_suite, normalize_suite_name
 
 
 LOG = logging.getLogger(__name__)
@@ -150,6 +150,9 @@ class LavaClient:
                     name, suite_id = str(item), None
                 if not name:
                     continue
+                if is_lava_suite(str(name)):
+                    LOG.debug("Skipping infrastructure suite %r for LAVA job %s", name, job_id)
+                    continue
                 suite_rows.append({"raw_name": str(name), "id": _integer(suite_id)})
 
             all_result_rows = _as_list(server.results.get_testjob_results_yaml(str(job_id)))
@@ -161,6 +164,8 @@ class LavaClient:
                 metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
                 name = item.get("name") or metadata.get("case")
                 suite_raw = str(item.get("suite") or "")
+                if is_lava_suite(suite_raw):
+                    continue
                 test_id = _integer(item.get("id"))
                 if test_id is None:
                     match = re.search(r"/results/testcase/(\d+)/?$", str(item.get("url", "")))

@@ -261,3 +261,8 @@ def distro_from_job_name(name: str) -> str | None:
 def normalize_suite_name(name: str) -> str:
     return re.sub(r"^\d+_", "", str(name or ""), count=1)
 
+
+def is_lava_suite(name: str) -> bool:
+    """Return whether a LAVA suite is the infrastructure-only `lava` suite."""
+    return normalize_suite_name(name).strip().casefold() == "lava"
+

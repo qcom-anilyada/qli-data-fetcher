@@ -15,6 +15,17 @@ Copy-Item .env.example .env
 
 The local staging database defaults to `data/qli_data_fetcher.sqlite3`. `.env`, local databases, and output folders are git-ignored. TLS verification is enabled by default; set `LAVA_SSL_VERIFY=false` only when necessary for the local certificate environment.
 
+For temporary GitHub access through the GitHub CLI, set `GITHUB_AUTH_MODE=gh` in `.env`. Verify the saved login with `gh api user --jq .login` (PowerShell: leave `.login` unquoted). A workflow-run metadata request alone is not an authentication check: run metadata and artifact listings can be public, while downloading the Actions summary ZIP requires valid GitHub credentials. The account/token must also have permission to read Actions artifacts. This mode invokes `gh api` directly and ignores `GH_TOKEN`/`GITHUB_TOKEN` from the fetcher environment so they cannot override the CLI's saved login. Re-authenticate with `gh auth login --hostname github.com --git-protocol https --web` if the identity check fails. If the identity request still returns 401, clear stale token variables from the current PowerShell session before retrying:
+
+```powershell
+Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+gh auth login --hostname github.com --git-protocol https --web
+gh api user --jq .login
+```
+
+Switch to `GITHUB_AUTH_MODE=token` and set `GITHUB_TOKEN` once the reviewed PAT is ready. TLS verification remains enabled.
+
 ## Modes
 
 Preview structured data without fetching raw LAVA logs or writing to a DB:

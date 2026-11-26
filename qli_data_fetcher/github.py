@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import time
 import zipfile
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,6 +34,14 @@ class GitHubError(RuntimeError):
 class GitHubClient:
     def __init__(self, settings: Settings):
         settings.require_github()
+        self.gh_executable = None
+        if settings.github_auth_mode == "gh":
+            self.gh_executable = shutil.which("gh")
+            if not self.gh_executable:
+                raise GitHubError("GITHUB_AUTH_MODE=gh requires the GitHub CLI ('gh') on PATH")
+            self.session = None
+            return
+
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {settings.github_token}",
@@ -42,6 +55,8 @@ class GitHubClient:
         self.session.mount("https://", HTTPAdapter(max_retries=retry))
 
     def get(self, path_or_url: str, params: dict | None = None) -> Any:
+        if self.gh_executable:
+            return self._gh_get(path_or_url, params)
         url = path_or_url if path_or_url.startswith("https://") else f"{API}{path_or_url}"
         response = self.session.get(url, params=params, timeout=(10, 60))
         if response.status_code == 401:
@@ -55,6 +70,63 @@ class GitHubClient:
         if response.content[:2] == b"PK":
             return response.content
         return response.json()
+
+    def _gh_get(self, path_or_url: str, params: dict | None = None) -> Any:
+        parsed = urlsplit(path_or_url)
+        if parsed.scheme:
+            if parsed.netloc.casefold() != "api.github.com":
+                raise GitHubError(f"Refusing non-GitHub API URL: {parsed.netloc}")
+            endpoint = parsed.path.lstrip("/")
+        else:
+            endpoint = path_or_url.lstrip("/")
+        query = dict(params or {})
+        if parsed.query:
+            for item in parsed.query.split("&"):
+                if "=" in item:
+                    key, value = item.split("=", 1)
+                    query.setdefault(key, value)
+
+        command = [self.gh_executable, "api", "--method", "GET", endpoint]
+        for key, value in query.items():
+            command.extend(("--field", f"{key}={value}"))
+        child_env = os.environ.copy()
+        # In gh mode, use gh's saved auth, not an unrelated/stale token loaded
+        # from this application's .env. gh gives these variables precedence.
+        child_env.pop("GH_TOKEN", None)
+        child_env.pop("GITHUB_TOKEN", None)
+        response = None
+        detail = ""
+        for attempt in range(4):
+            try:
+                response = subprocess.run(command, capture_output=True, timeout=120, env=child_env)
+            except subprocess.TimeoutExpired as exc:
+                if attempt == 3:
+                    raise GitHubError(f"GitHub CLI request timed out for {endpoint}") from exc
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            if response.returncode == 0:
+                break
+            detail = response.stderr.decode("utf-8", errors="replace").strip()
+            if "HTTP 401" in detail or "Requires authentication" in detail:
+                raise GitHubError(
+                    "GitHub rejected the GitHub CLI credentials for "
+                    f"{endpoint}. Re-authenticate with `gh auth login "
+                    "--hostname github.com --git-protocol https --web`, then "
+                    "verify with `gh api user --jq .login`. "
+                    f"GitHub response: {detail[:300]}"
+                )
+            transient = any(f"HTTP {status}" in detail for status in (429, 500, 502, 503, 504))
+            if not transient or attempt == 3:
+                raise GitHubError(f"gh api failed for {endpoint}: {detail[:500] or 'unknown error'}")
+            time.sleep(0.5 * (2 ** attempt))
+        if response is None or response.returncode:
+            raise GitHubError(f"gh api failed for {endpoint}: {detail[:500] or 'unknown error'}")
+        if parsed.path.endswith("/zip") or response.stdout[:2] == b"PK":
+            return response.stdout
+        try:
+            return json.loads(response.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return response.stdout.decode("utf-8", errors="replace")
 
     def _pages(self, path: str, key: str, params: dict | None = None) -> list[dict]:
         page = 1
@@ -82,8 +154,11 @@ class GitHubClient:
                     f"/repos/{OWNER}/{REPO}/actions/workflows/{workflow}/runs",
                     "workflow_runs", {"created": f"{start_date}..{end_date}"},
                 )
-            except requests.HTTPError as exc:
-                if getattr(exc.response, "status_code", None) == 404:
+            except (requests.HTTPError, GitHubError) as exc:
+                not_found = getattr(exc.response, "status_code", None) == 404
+                if isinstance(exc, GitHubError) and "404" in str(exc):
+                    not_found = True
+                if not_found:
                     LOG.info("Workflow %s is not present; skipping it", workflow)
                     continue
                 raise
@@ -94,7 +169,7 @@ class GitHubClient:
 
     def run_jobs(self, run_id: int) -> list[dict]:
         return self._pages(
-            f"/repos/{OWNER}/{REPO}/actions/runs/{run_id}/jobs", "jobs", {"filter": "all"}
+            f"/repos/{OWNER}/{REPO}/actions/runs/{run_id}/jobs", "jobs", {"filter": "latest"}
         )
 
     def run_artifacts(self, run_id: int) -> list[dict]:
@@ -108,6 +183,9 @@ class GitHubClient:
 
     def job_logs(self, job_id: int) -> str:
         url = f"{API}/repos/{OWNER}/{REPO}/actions/jobs/{job_id}/logs"
+        if self.gh_executable:
+            data = self.get(url)
+            return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else str(data)
         response = self.session.get(url, timeout=(10, 60), allow_redirects=True)
         response.raise_for_status()
         return response.text
@@ -119,10 +197,27 @@ class GitHubClient:
         return self.get(f"/repos/{OWNER}/{REPO}/pulls/{number}")
 
     def pull_requests_updated(self, start_date: str, end_date: str) -> list[dict]:
-        items = self._pages(f"/repos/{OWNER}/{REPO}/pulls", "", {
-            "state": "all", "sort": "updated", "direction": "desc",
-        })
-        return [p for p in items if start_date <= str(p.get("updated_at", ""))[:10] <= end_date]
+        path = f"/repos/{OWNER}/{REPO}/pulls"
+        result: list[dict] = []
+        page = 1
+        while True:
+            batch = self.get(path, {
+                "state": "all", "sort": "updated", "direction": "desc",
+                "per_page": 100, "page": page,
+            })
+            if not isinstance(batch, list):
+                raise GitHubError("Unexpected pull-request list response")
+            older_than_range = False
+            for pr in batch:
+                updated = str(pr.get("updated_at", ""))[:10]
+                if updated < start_date:
+                    older_than_range = True
+                    break
+                if updated <= end_date:
+                    result.append(pr)
+            if older_than_range or len(batch) < 100:
+                return result
+            page += 1
 
     def issue_comments(self, issue_number: int) -> list[dict]:
         return self._pages(f"/repos/{OWNER}/{REPO}/issues/{issue_number}/comments", "")
@@ -133,44 +228,57 @@ class GitHubClient:
     def resolve_prs(self, runs: list[dict], start_date: str, end_date: str) -> dict[int, dict]:
         wanted = {int(r["id"]) for r in runs}
         by_id: dict[int, dict] = {}
-        prs = self.pull_requests_updated(start_date, end_date)
-        for pr in prs:
-            number = int(pr["number"])
-            try:
-                comments = self.issue_comments(number)
-            except Exception as exc:
-                LOG.warning("PR comment fetch failed for #%s: %s", number, exc)
-                continue
-            self._map_bot_comments(comments, pr, wanted, by_id)
-        unresolved = wanted - set(by_id)
+        # The bot comment contains the run URL and lives on the PR's issue
+        # timeline. Search those comments once before walking PRs and fetching
+        # each PR's comment pages individually.
+        unresolved = set(wanted)
+        since = f"{start_date}T00:00:00Z"
+        try:
+            comments = self.repo_comments_since(since)
+            runs_by_issue: dict[int, set[int]] = {}
+            for comment in comments:
+                if not self._is_actions_bot(comment):
+                    continue
+                matches = {int(value) for value in RUN_URL_RE.findall(comment.get("body", ""))
+                           if int(value) in unresolved}
+                if not matches:
+                    continue
+                issue = re.search(r"/issues/(\d+)$", str(comment.get("issue_url", "")))
+                if issue:
+                    runs_by_issue.setdefault(int(issue.group(1)), set()).update(matches)
+
+            for number, matched_runs in runs_by_issue.items():
+                try:
+                    pr = self.pull_request(number)
+                except Exception as exc:
+                    LOG.warning("PR metadata fetch failed for #%s: %s", number, exc)
+                    continue
+                for run_id in matched_runs:
+                    by_id.setdefault(run_id, pr)
+            unresolved = wanted - set(by_id)
+        except Exception as exc:
+            LOG.warning("Actions bot comment lookup failed; falling back to PR scan: %s", exc)
+
+        # Fallback for older or missing bot comments. Stop paging once the
+        # descending updated-at list is older than the requested date range.
         if unresolved:
-            since = f"{start_date}T00:00:00Z"
             try:
-                comments = self.repo_comments_since(since)
-                pr_cache: dict[int, dict | None] = {}
-                for comment in comments:
-                    if not self._is_actions_bot(comment):
-                        continue
-                    matches = [int(x) for x in RUN_URL_RE.findall(comment.get("body", ""))
-                               if int(x) in unresolved]
-                    if not matches:
-                        continue
-                    issue_url = comment.get("issue_url", "")
-                    issue = re.search(r"/issues/(\d+)$", issue_url)
-                    if not issue:
-                        continue
-                    number = int(issue.group(1))
-                    if number not in pr_cache:
-                        try:
-                            pr_cache[number] = self.pull_request(number)
-                        except Exception:
-                            pr_cache[number] = None
-                    pr = pr_cache[number]
-                    if pr:
-                        for run_id in matches:
-                            by_id.setdefault(run_id, pr)
+                prs = self.pull_requests_updated(start_date, end_date)
             except Exception as exc:
-                LOG.warning("Supplemental PR-comment scan failed: %s", exc)
+                LOG.warning("Updated PR list fetch failed: %s", exc)
+                prs = []
+            for pr in prs:
+                number = int(pr["number"])
+                try:
+                    comments = self.issue_comments(number)
+                except Exception as exc:
+                    LOG.warning("PR comment fetch failed for #%s: %s", number, exc)
+                    continue
+                self._map_bot_comments(comments, pr, unresolved, by_id)
+            unresolved = wanted - set(by_id)
+
+        if unresolved:
+            LOG.warning("Could not map workflow runs to PRs: %s", sorted(unresolved))
 
         result = {}
         for run_id, pr in by_id.items():
@@ -200,7 +308,52 @@ class GitHubClient:
 
     def summaries_for_run(self, run: dict, settings: Settings) -> list[dict]:
         run_id = int(run["id"])
-        jobs = self.run_jobs(run_id)
+        # Summary artifacts are self-contained: besides the complete test matrix,
+        # they include the All jobs summary that maps target names to LAVA jobs.
+        # Read them first so a transient failure in GitHub's often-large Jobs API
+        # response cannot prevent us from recovering the actual test data.
+        artifacts_error = None
+        try:
+            artifacts = self.run_artifacts(run_id)
+        except Exception as exc:
+            artifacts_error = exc
+            artifacts = []
+            LOG.warning("Artifact listing failed for run %s: %s", run_id, exc)
+
+        artifacts_by_name: dict[str, list[dict]] = {}
+        artifact_distros: list[str] = []
+        available_artifact_names: set[str] = set()
+        suffix = "-test_job_summary"
+        for artifact in artifacts:
+            name = str(artifact.get("name", ""))
+            artifacts_by_name.setdefault(name.casefold(), []).append(artifact)
+            if not artifact.get("expired"):
+                available_artifact_names.add(name.casefold())
+            if not artifact.get("expired") and name.casefold().endswith(suffix):
+                distro = name[:-len(suffix)].strip()
+                if distro and distro.casefold() not in {x.casefold() for x in artifact_distros}:
+                    artifact_distros.append(distro)
+
+        workflow = str(run.get("_workflow_file", run.get("path", "")))
+        expected = settings.expected_wrynose_distros if "wrynose" in workflow.casefold() else settings.expected_master_distros
+        expected = list(expected)
+
+        # The jobs API is only needed to discover older/no-artifact distros or to
+        # fall back to Checks/job logs. In particular, do not request filter=all:
+        # rerun-heavy workflows can return hundreds of duplicate-attempt jobs.
+        missing_artifact_distros = [
+            distro for distro in expected
+            if f"{distro}-test_job_summary".casefold() not in available_artifact_names
+        ]
+        jobs_error = None
+        jobs: list[dict] = []
+        if missing_artifact_distros or not artifact_distros or not expected:
+            try:
+                jobs = self.run_jobs(run_id)
+            except Exception as exc:
+                jobs_error = exc
+                LOG.warning("Jobs listing failed for run %s; using summary artifacts: %s", run_id, exc)
+
         newest: dict[str, dict] = {}
         discovered: list[str] = []
         for job in jobs:
@@ -213,34 +366,31 @@ class GitHubClient:
                 discovered.append(distro)
             elif _job_attempt_key(job) > _job_attempt_key(newest[key]):
                 newest[key] = job
-        workflow = str(run.get("_workflow_file", run.get("path", "")))
-        expected = settings.expected_wrynose_distros if "wrynose" in workflow.casefold() else settings.expected_master_distros
-        distros = list(dict.fromkeys([*expected, *discovered]))
-        if not discovered:
-            raise GitHubError("No distro publish-summary jobs found for this workflow")
 
-        try:
-            artifacts = self.run_artifacts(run_id)
-        except Exception as exc:
-            LOG.warning("Artifact listing failed for run %s: %s", run_id, exc)
-            artifacts = []
-        artifacts_by_name: dict[str, list[dict]] = {}
-        for artifact in artifacts:
-            artifacts_by_name.setdefault(str(artifact.get("name", "")).casefold(), []).append(artifact)
+        distros = list(dict.fromkeys([
+            *expected,
+            *discovered,
+            *artifact_distros,
+        ]))
+        if not distros:
+            reasons = ["no distro summary artifacts or publish-summary jobs found"]
+            if artifacts_error:
+                reasons.append(f"artifact listing failed: {artifacts_error}")
+            if jobs_error:
+                reasons.append(f"jobs listing failed: {jobs_error}")
+            raise IncompleteRunError(reasons)
 
         tables = []
         missing = []
         for distro in distros:
             job = newest.get(distro.casefold())
-            if not job:
-                if distro in expected:
-                    missing.append(f"expected distro job missing: {distro}")
-                continue
             artifact_name = f"{distro}-test_job_summary"
-            candidates = [a for a in artifacts_by_name.get(artifact_name.casefold(), []) if not a.get("expired")]
+            candidates = [a for a in artifacts_by_name.get(artifact_name.casefold(), [])
+                          if not a.get("expired")]
             candidates.sort(key=lambda a: str(a.get("created_at", "")), reverse=True)
             parsed = None
             parse_errors = []
+            authentication_failed = False
             for artifact in candidates:
                 try:
                     markdown = self._read_summary_archive(
@@ -250,21 +400,51 @@ class GitHubClient:
                     break
                 except Exception as exc:
                     parse_errors.append(str(exc))
+                    error_text = str(exc).casefold()
+                    if ("rejected the github cli credentials" in error_text
+                            or "rejected github_token" in error_text
+                            or "http 401" in error_text
+                            or "requires authentication" in error_text):
+                        authentication_failed = True
+                        break
             if parsed is None:
-                for markdown, source in self._fallback_summaries(job):
+                if job:
+                    fallback_summaries = self._fallback_summaries(job)
+                else:
+                    fallback_summaries = ()
+                for markdown, source in fallback_summaries:
                     try:
                         parsed = parse_summary(markdown, distro, source)
                         break
                     except Exception as exc:
                         parse_errors.append(str(exc))
             if parsed is None:
-                missing.append(f"{distro}: no complete summary; " + "; ".join(parse_errors[-3:]))
+                reason = f"{distro}: no complete summary"
+                if not candidates and not job:
+                    reason += "; no matching artifact or publish-summary job"
+                if parse_errors:
+                    reason += "; " + "; ".join(parse_errors[-3:])
+                missing.append(reason)
+                if authentication_failed:
+                    missing.append(
+                        "Stopping artifact downloads because GitHub authentication was rejected"
+                    )
+                    break
                 continue
             tables.append(parsed)
         if missing:
-            raise IncompleteRunError(missing)
+            if jobs_error:
+                missing.append(f"GitHub jobs listing failed: {jobs_error}")
+            if artifacts_error:
+                missing.append(f"GitHub artifact listing failed: {artifacts_error}")
+            raise IncompleteRunError(missing, partial_tables=tables)
         if not tables:
-            raise IncompleteRunError(["no distro summaries parsed"])
+            reasons = ["no distro summaries parsed"]
+            if jobs_error:
+                reasons.append(f"GitHub jobs listing failed: {jobs_error}")
+            if artifacts_error:
+                reasons.append(f"GitHub artifact listing failed: {artifacts_error}")
+            raise IncompleteRunError(reasons)
         return tables
 
     def _fallback_summaries(self, job: dict):
@@ -301,8 +481,9 @@ class GitHubClient:
 
 
 class IncompleteRunError(GitHubError):
-    def __init__(self, reasons: list[str]):
+    def __init__(self, reasons: list[str], partial_tables: list[dict] | None = None):
         self.reasons = reasons
+        self.partial_tables = partial_tables or []
         super().__init__("; ".join(reasons))
 
 
