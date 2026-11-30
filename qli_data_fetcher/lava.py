@@ -13,7 +13,7 @@ import yaml
 
 from .config import Settings
 from .models import JobData, SuiteData
-from .parsing import is_lava_suite, normalize_suite_name
+from .parsing import is_lava_suite, normalize_suite_name, yaml_load
 
 
 LOG = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def _decode_yaml(value: Any) -> Any:
         value = value.decode("utf-8", errors="replace")
     if isinstance(value, str):
         try:
-            return yaml.safe_load(value)
+            return yaml_load(value)
         except yaml.YAMLError as exc:
             raise LavaError(f"LAVA returned invalid YAML: {exc}") from exc
     return value

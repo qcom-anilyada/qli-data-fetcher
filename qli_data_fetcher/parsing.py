@@ -2,9 +2,29 @@ from __future__ import annotations
 
 import html
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
+
 from .models import Cell
+
+try:
+    from yaml import CSafeLoader as _YAML_LOADER
+except ImportError:  # pragma: no cover - only when the wheel lacks libyaml
+    from yaml import SafeLoader as _YAML_LOADER
+
+
+def yaml_load(text: str) -> Any:
+    """Parse YAML with libyaml's C loader when the installed wheel has it.
+
+    `yaml.safe_load` selects PyYAML's pure-Python loader, which costs seconds
+    of GIL-holding CPU on a multi-megabyte LAVA job log and therefore
+    serialises the whole log-fetch thread pool. The C loader is ~8.5x faster
+    and returns equal results; both raise `yaml.YAMLError` subclasses, so
+    callers' error handling is unaffected.
+    """
+    return yaml.load(text, Loader=_YAML_LOADER)
 
 
 LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)", re.I)

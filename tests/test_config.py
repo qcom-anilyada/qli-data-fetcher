@@ -22,6 +22,10 @@ def log_workers(value=None):
     return loaded(MAX_WORKERS_LAVA_LOGS=value).lava_log_workers
 
 
+def github_workers(value=None):
+    return loaded(MAX_WORKERS_GITHUB=value).github_workers
+
+
 class SettingsTests(unittest.TestCase):
     def test_an_explicit_worker_count_is_honoured(self):
         self.assertEqual(workers("32"), 32)
@@ -42,21 +46,39 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(workers(value), config.DEFAULT_LAVA_WORKERS)
                 self.assertEqual(log_workers(value), config.DEFAULT_LAVA_LOG_WORKERS)
 
-    def test_the_two_pools_are_sized_independently(self):
-        # Metadata is latency-bound and scales past 8; log download is
-        # bandwidth-bound and gets slower past 8. One env var must not move both.
+    def test_the_pools_are_sized_independently(self):
+        # The two LAVA pools do different work against different endpoints, and
+        # GitHub is a third limit entirely. One env var must not move the rest.
         settings = loaded(MAX_WORKERS_LAVA="24")
         self.assertEqual(settings.lava_workers, 24)
         self.assertEqual(settings.lava_log_workers, config.DEFAULT_LAVA_LOG_WORKERS)
+        self.assertEqual(settings.github_workers, config.DEFAULT_GITHUB_WORKERS)
 
         settings = loaded(MAX_WORKERS_LAVA_LOGS="3")
         self.assertEqual(settings.lava_log_workers, 3)
         self.assertEqual(settings.lava_workers, config.DEFAULT_LAVA_WORKERS)
 
-    def test_the_defaults_sit_inside_the_ceiling(self):
+        settings = loaded(MAX_WORKERS_GITHUB="5")
+        self.assertEqual(settings.github_workers, 5)
+        self.assertEqual(settings.lava_workers, config.DEFAULT_LAVA_WORKERS)
+        self.assertEqual(settings.lava_log_workers, config.DEFAULT_LAVA_LOG_WORKERS)
+
+    def test_the_github_pool_has_its_own_lower_ceiling(self):
+        # GitHub's secondary rate limits punish high concurrency, so this pool
+        # must not inherit the much larger LAVA ceiling.
+        self.assertLess(config.GITHUB_WORKER_CEILING, config.LAVA_WORKER_CEILING)
+        self.assertEqual(github_workers("500"), config.GITHUB_WORKER_CEILING)
+        self.assertEqual(github_workers("0"), 1)
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                self.assertEqual(github_workers(value), config.DEFAULT_GITHUB_WORKERS)
+
+    def test_the_defaults_sit_inside_their_ceilings(self):
         self.assertLessEqual(config.DEFAULT_LAVA_WORKERS, config.LAVA_WORKER_CEILING)
         self.assertLessEqual(config.DEFAULT_LAVA_LOG_WORKERS, config.LAVA_WORKER_CEILING)
         self.assertGreaterEqual(config.DEFAULT_LAVA_LOG_WORKERS, 1)
+        self.assertLessEqual(config.DEFAULT_GITHUB_WORKERS, config.GITHUB_WORKER_CEILING)
+        self.assertGreaterEqual(config.DEFAULT_GITHUB_WORKERS, 1)
 
 
 if __name__ == "__main__":

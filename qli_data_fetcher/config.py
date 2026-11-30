@@ -9,22 +9,30 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-# LAVA concurrency. Both pools are bounded by the LAVA API rather than by this
-# machine: a worker spends its time blocked on a socket, not on a core, so the
-# local core count is not the useful limit and is deliberately not consulted.
+# Worker pool sizes. Workers spend their time blocked on a socket rather than on
+# a core, so the local core count is not the useful limit and is not consulted.
 #
-# The two pools do different work and do not scale alike. Measured on one
-# workflow of 130 jobs:
+# Both LAVA pools scale with concurrency. An earlier measurement concluded that
+# log fetching was bandwidth-bound and got worse past 8 workers; that was wrong.
+# The regression was GIL contention on parsing a multi-megabyte log with
+# PyYAML's pure-Python loader, not a saturated link. With parsing.yaml_load
+# using libyaml, 24 jobs through the real log path measured:
 #
-#   metadata (XML-RPC round trips, N5)   8 -> 32.8s   16 -> 18.7s   32 -> 16.6s
-#   Qt logs  (log payload download, N8)  8 -> 142s    16 -> 171s
+#   pure-Python loader,  8 workers   54.4s   (0.44 jobs/s)
+#   libyaml loader,      8 workers   11.1s   (2.16 jobs/s)
+#   libyaml loader,     16 workers    8.5s   (2.84 jobs/s)
 #
-# Metadata is latency-bound, so concurrency hides the round trips and the knee
-# sits near 16. Log fetching is bandwidth-bound: past 8 workers the same pipe
-# is divided more ways, per-job latency triples, and total time gets worse.
+# Network alone is flat at ~2.5s per job and scales 9.2x from 1 to 16 workers.
+# Metadata is many small XML-RPC round trips and its knee sits near 16: on 30
+# jobs, 32 workers saved only 0.4s over 16.
 LAVA_WORKER_CEILING = 64
 DEFAULT_LAVA_WORKERS = 16
-DEFAULT_LAVA_LOG_WORKERS = 8
+DEFAULT_LAVA_LOG_WORKERS = 16
+
+# GitHub is rate-limited rather than latency-limited, and its secondary limits
+# punish high concurrency, so this pool gets a much lower ceiling of its own.
+GITHUB_WORKER_CEILING = 16
+DEFAULT_GITHUB_WORKERS = 8
 
 
 def _bool(value: str | None, default: bool = True) -> bool:
@@ -33,11 +41,11 @@ def _bool(value: str | None, default: bool = True) -> bool:
     return value.strip().casefold() not in {"0", "false", "no", "off"}
 
 
-def _workers(value: str | None, default: int) -> int:
-    """Clamp a worker-count setting to 1..LAVA_WORKER_CEILING."""
+def _workers(value: str | None, default: int, ceiling: int = LAVA_WORKER_CEILING) -> int:
+    """Clamp a worker-count setting to 1..ceiling."""
     if value is None or not value.strip():
-        return min(LAVA_WORKER_CEILING, max(1, default))
-    return min(LAVA_WORKER_CEILING, max(1, int(value)))
+        return min(ceiling, max(1, default))
+    return min(ceiling, max(1, int(value)))
 
 
 def _csv(value: str | None) -> tuple[str, ...]:
@@ -60,6 +68,7 @@ class Settings:
     mysql_database: str
     lava_workers: int
     lava_log_workers: int
+    github_workers: int
     expected_master_distros: tuple[str, ...]
     expected_wrynose_distros: tuple[str, ...]
 
@@ -88,6 +97,8 @@ class Settings:
             lava_workers=_workers(os.getenv("MAX_WORKERS_LAVA"), DEFAULT_LAVA_WORKERS),
             lava_log_workers=_workers(os.getenv("MAX_WORKERS_LAVA_LOGS"),
                                       DEFAULT_LAVA_LOG_WORKERS),
+            github_workers=_workers(os.getenv("MAX_WORKERS_GITHUB"),
+                                    DEFAULT_GITHUB_WORKERS, GITHUB_WORKER_CEILING),
             expected_master_distros=_csv(os.getenv(
                 "EXPECTED_DISTROS_MASTER",
                 "nodistro,qcom-distro,qcom-distro_linux-qcom-6.18",

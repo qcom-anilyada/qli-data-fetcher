@@ -120,6 +120,7 @@ COUNT_LABELS = {
     "jobs_used": "jobs actually used by the matrix",
     "json_file": "snapshot file",
     "known_issue_url": "known_issue_url column",
+    "logs_skipped_boot_only": "log downloads skipped (boot-only jobs)",
     "mapped": "runs mapped to a pull request",
     "max_seconds": "slowest fetch (s)",
     "median_seconds": "median fetch (s)",

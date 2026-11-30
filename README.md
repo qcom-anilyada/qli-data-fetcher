@@ -26,26 +26,31 @@ gh api user --jq .login
 
 Switch to `GITHUB_AUTH_MODE=token` and set `GITHUB_TOKEN` once the reviewed PAT is ready. TLS verification remains enabled.
 
-## LAVA concurrency
+## Concurrency
 
-Two independent thread pools talk to LAVA, sized by two environment variables. Leave both blank to use the measured defaults. Both are clamped to `1..64`.
+Three independent thread pools, sized by three environment variables. Leave them blank to use the measured defaults.
 
-| Variable | Pool | Default | Scales with concurrency |
+| Variable | Pool | Default | Ceiling |
 |---|---|---|---|
-| `MAX_WORKERS_LAVA` | Job metadata (`N5_fetch_LAVA_data`, and the matching step in `logs-only`) | 16 | Yes — latency-bound |
-| `MAX_WORKERS_LAVA_LOGS` | Qt log download (`N8_fetch_Qt_logs`) | 8 | No — bandwidth-bound |
+| `MAX_WORKERS_LAVA` | LAVA job metadata (`N5_parallel_LAVA_XMLRPC_enrichment`, and the matching step in `logs-only`) | 16 | 64 |
+| `MAX_WORKERS_LAVA_LOGS` | Qt log download (`N8_fetch_Qt_logs`, `N3_fetch_and_store_Qt_logs`) | 16 | 64 |
+| `MAX_WORKERS_GITHUB` | PR resolution (`N2_resolve_PR_associations`) | 8 | 16 |
 
-Workers block on sockets rather than using cores, so neither is bounded by the local core count; the LAVA API and the network link are the limits. Measured on one 130-job workflow:
+Workers block on sockets rather than using cores, so none of these is bounded by the local core count. The LAVA pools are limited by the LAVA API; the GitHub pool is limited by GitHub's rate limits, whose secondary limits punish high concurrency, hence the much lower ceiling.
 
-| Workers | Metadata | Qt logs |
-|---|---|---|
-| 8 | 32.8 s | 142 s |
-| 16 | 18.7 s | 171 s |
-| 32 | 16.6 s | not measured |
+Both LAVA pools scale with concurrency. An earlier version of this file claimed log fetching was bandwidth-bound and got *worse* past 8 workers; that was wrong. The measured regression was GIL contention on parsing a multi-megabyte log with PyYAML's pure-Python loader, not a saturated link. `parsing.yaml_load` now uses libyaml's C loader, which is about 8.5× faster on the same input and compares equal. Measured over 24 jobs through the real log-fetch path:
 
-Metadata is many small XML-RPC round trips, so concurrency hides the latency and the knee sits near 16; past that, gains are under 15% while per-job latency triples. Log download moves large payloads over one link, so extra workers only divide the same bandwidth — at 16 workers the per-job median went from 8.8 s to 22.7 s and the total got worse. Raise `MAX_WORKERS_LAVA_LOGS` only if you measure a gain on your own link. Each step publishes the worker count it used in `report.html`, so a change is visible in the next run report.
+| | Wall | Jobs/s | Median per job |
+|---|---|---|---|
+| Pure-Python loader, 8 workers | 54.4 s | 0.44 | 14.84 s |
+| libyaml loader, 8 workers | 11.1 s | 2.16 | 2.93 s |
+| libyaml loader, 16 workers | 8.5 s | 2.84 | 3.96 s |
 
-Lower either value if the LAVA API starts refusing or timing out requests.
+Network time alone is flat at about 2.5 s per job and scales 9.2× from 1 to 16 workers, which is what rules bandwidth out. Metadata is many small XML-RPC round trips and its knee sits near 16: on 30 jobs, 32 workers saved only 0.4 s over 16.
+
+Log downloads are also skipped outright for jobs whose log body is never read — a `complete` job whose only testcase is `boot` gets a fixed placeholder row, and a job in any other state produces no rows at all. Roughly a quarter of jobs are boot-only. `report.html` shows the count as *log downloads skipped (boot-only jobs)*, alongside the worker count each step used.
+
+Lower any value if the upstream API starts refusing or timing out requests.
 
 ## Modes
 

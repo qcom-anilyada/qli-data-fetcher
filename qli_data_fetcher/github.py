@@ -7,9 +7,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import zipfile
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 import requests
@@ -35,16 +37,18 @@ class GitHubClient:
     def __init__(self, settings: Settings):
         settings.require_github()
         self.gh_executable = None
+        self.workers = settings.github_workers
+        self._token = settings.github_token
+        self._sessions = threading.local()
         if settings.github_auth_mode == "gh":
             self.gh_executable = shutil.which("gh")
             if not self.gh_executable:
                 raise GitHubError("GITHUB_AUTH_MODE=gh requires the GitHub CLI ('gh') on PATH")
-            self.session = None
-            return
 
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {settings.github_token}",
+    def _new_session(self) -> requests.Session:
+        session = requests.Session()
+        session.headers.update({
+            "Authorization": f"Bearer {self._token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "qli-data-fetcher/0.1",
@@ -52,13 +56,64 @@ class GitHubClient:
         retry = Retry(total=3, connect=3, read=2, backoff_factor=0.5,
                       status_forcelist=(429, 500, 502, 503, 504),
                       allowed_methods=frozenset({"GET"}))
-        self.session.mount("https://", HTTPAdapter(max_retries=retry))
+        session.mount("https://", HTTPAdapter(max_retries=retry))
+        return session
+
+    @property
+    def session(self) -> requests.Session | None:
+        """One requests.Session per thread, or None in gh mode.
+
+        A Session is only safe to share between threads while nothing mutates
+        it. resolve_prs fetches PRs and comments concurrently, so give each
+        worker its own session and connection pool rather than rely on that.
+        """
+        if self.gh_executable:
+            return None
+        session = getattr(self._sessions, "session", None)
+        if session is None:
+            session = self._new_session()
+            self._sessions.session = session
+        return session
+
+    def _http(self) -> requests.Session:
+        session = self.session
+        if session is None:
+            raise GitHubError("An HTTP session is not available in gh mode")
+        return session
+
+    def _fetch_each(self, numbers: Iterable[int], fetch: Callable[[int], Any],
+                    failure_message: str) -> dict[int, Any]:
+        """Fetch one item per number concurrently, keyed by number.
+
+        Each number is an independent request, so a failure drops only that
+        number — the same behaviour as the serial loops this replaces. Callers
+        merge in their own sequence order, which is what keeps the downstream
+        `setdefault` first-wins resolution independent of completion order.
+        """
+        ordered = list(dict.fromkeys(numbers))
+        results: dict[int, Any] = {}
+        if len(ordered) < 2 or self.workers < 2:
+            for number in ordered:
+                try:
+                    results[number] = fetch(number)
+                except Exception as exc:
+                    LOG.warning(failure_message, number, exc)
+            return results
+        with ThreadPoolExecutor(max_workers=min(self.workers, len(ordered))) as pool:
+            futures = {pool.submit(fetch, number): number for number in ordered}
+            for future in as_completed(futures):
+                number = futures[future]
+                try:
+                    results[number] = future.result()
+                except Exception as exc:
+                    LOG.warning(failure_message, number, exc)
+        return results
 
     def get(self, path_or_url: str, params: dict | None = None) -> Any:
         if self.gh_executable:
             return self._gh_get(path_or_url, params)
         url = path_or_url if path_or_url.startswith("https://") else f"{API}{path_or_url}"
-        response = self.session.get(url, params=params, timeout=(10, 60))
+        response = self._http().get(url, params=params, timeout=(10, 60))
         if response.status_code == 401:
             raise GitHubError("GitHub rejected GITHUB_TOKEN (401)")
         if response.status_code == 403:
@@ -186,7 +241,7 @@ class GitHubClient:
         if self.gh_executable:
             data = self.get(url)
             return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else str(data)
-        response = self.session.get(url, timeout=(10, 60), allow_redirects=True)
+        response = self._http().get(url, timeout=(10, 60), allow_redirects=True)
         response.raise_for_status()
         return response.text
 
@@ -247,11 +302,13 @@ class GitHubClient:
                 if issue:
                     runs_by_issue.setdefault(int(issue.group(1)), set()).update(matches)
 
+            fetched = self._fetch_each(runs_by_issue, self.pull_request,
+                                       "PR metadata fetch failed for #%s: %s")
+            # Merge in discovery order, not completion order, so that two issues
+            # claiming the same run resolve to the same PR as the serial version.
             for number, matched_runs in runs_by_issue.items():
-                try:
-                    pr = self.pull_request(number)
-                except Exception as exc:
-                    LOG.warning("PR metadata fetch failed for #%s: %s", number, exc)
+                pr = fetched.get(number)
+                if pr is None:
                     continue
                 for run_id in matched_runs:
                     by_id.setdefault(run_id, pr)
@@ -267,12 +324,11 @@ class GitHubClient:
             except Exception as exc:
                 LOG.warning("Updated PR list fetch failed: %s", exc)
                 prs = []
+            fetched = self._fetch_each([int(pr["number"]) for pr in prs], self.issue_comments,
+                                       "PR comment fetch failed for #%s: %s")
             for pr in prs:
-                number = int(pr["number"])
-                try:
-                    comments = self.issue_comments(number)
-                except Exception as exc:
-                    LOG.warning("PR comment fetch failed for #%s: %s", number, exc)
+                comments = fetched.get(int(pr["number"]))
+                if comments is None:
                     continue
                 self._map_bot_comments(comments, pr, unresolved, by_id)
             unresolved = wanted - set(by_id)

@@ -12,7 +12,7 @@ from .github import GitHubClient, IncompleteRunError, make_pr_record, make_run_r
 from .lava import LavaClient
 from .models import Cell, DistroData, JobData, WorkflowData
 from .parsing import plain
-from .qtlogs import build_log_rows, error_log_payload
+from .qtlogs import build_log_rows, error_log_payload, needs_raw_log
 from .runlog import RunOutput
 from .storage import AlreadyIngested, Store
 
@@ -273,6 +273,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
 
         qt_payloads = {}
         log_fetch_seconds: dict[int, float] = {}
+        logs_skipped_boot_only = 0
         with _node(output, run_trace, "N8_fetch_Qt_logs", run_id) as node:
             if used_jobs:
                 lava = LavaClient(settings)
@@ -290,12 +291,16 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                                                                  job.error if job else "LAVA metadata unavailable")
                             log_fetch_seconds[jid] = 0.0
                             continue
-                        if job.status not in {"complete", "incomplete"}:
-                            qt_payloads[jid] = build_log_rows(jid, job, sorted(names_by_job.get(jid, set())), "")
+                        testcases = sorted(names_by_job.get(jid, set()))
+                        if not needs_raw_log(job.status, testcases):
+                            # build_log_rows ignores the body for these, so the
+                            # download would be fetched only to be discarded.
+                            qt_payloads[jid] = build_log_rows(jid, job, testcases, "")
                             log_fetch_seconds[jid] = 0.0
+                            if job.status == "complete":
+                                logs_skipped_boot_only += 1
                             continue
-                        futures[pool.submit(_fetch_and_build_qt_timed, lava, jid, job,
-                                            sorted(names_by_job.get(jid, set())))] = jid
+                        futures[pool.submit(_fetch_and_build_qt_timed, lava, jid, job, testcases)] = jid
                     for future in as_completed(futures):
                         jid = futures[future]
                         try:
@@ -311,6 +316,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                                            str(exc), job_id=jid)
             node["counts"] = {"jobs": len(qt_payloads),
                               "errors": sum(p.get("fetch_status") == "error" for p in qt_payloads.values()),
+                              "logs_skipped_boot_only": logs_skipped_boot_only,
                               "workers": settings.lava_log_workers,
                               **_duration_summary(log_fetch_seconds)}
 
@@ -503,7 +509,7 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
         return 0
     settings.require_lava()
     lava = LavaClient(settings)
-    completed = errors = skipped = 0
+    completed = errors = skipped = skipped_boot_only = 0
     with output.node("N3_fetch_and_store_Qt_logs") as node:
         # Log fetching, so it uses the log pool rather than the metadata pool.
         with ThreadPoolExecutor(max_workers=settings.lava_log_workers) as pool:
@@ -514,7 +520,9 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
             for future in as_completed(futures):
                 jid = futures[future]
                 try:
-                    payload = future.result()
+                    payload, fetched = future.result()
+                    if not fetched and payload["job_status"] == "complete":
+                        skipped_boot_only += 1
                 except Exception as exc:
                     payload = error_log_payload(contexts.get(jid, {}).get("status"), exc)
                 try:
@@ -530,22 +538,26 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
                     errors += 1
                     output.failure(0, "logs-only", "qt_log_store_error", "N3_fetch_and_store_Qt_logs", str(exc), job_id=jid)
         node["counts"] = {"jobs_selected": len(work), "written": completed, "skipped": skipped,
-                          "errors": errors, "workers": settings.lava_log_workers}
+                          "errors": errors, "logs_skipped_boot_only": skipped_boot_only,
+                          "workers": settings.lava_log_workers}
     output.finish(mode="logs-only", backend=args.backend, jobs_selected=len(work),
                   jobs_written=completed, jobs_skipped=skipped, errors=errors,
+                  logs_skipped_boot_only=skipped_boot_only,
                   lava_log_workers=settings.lava_log_workers)
     return 1 if errors else 0
 
 
-def _logs_only_one(lava: LavaClient, job_id: int, context: dict, testcases: list[str]) -> dict:
+def _logs_only_one(lava: LavaClient, job_id: int, context: dict,
+                   testcases: list[str]) -> tuple[dict, bool]:
+    """Build one job's log rows; the flag reports whether the body was fetched."""
     status = context.get("status")
     if not status:
         context = lava.fetch_log_context(job_id)
         status = context.get("status")
-    if status not in {"complete", "incomplete"}:
-        return build_log_rows(job_id, context, testcases, "")
+    if not needs_raw_log(status, testcases):
+        return build_log_rows(job_id, context, testcases, ""), False
     text = lava.fetch_log(job_id)
-    return build_log_rows(job_id, context, testcases, text)
+    return build_log_rows(job_id, context, testcases, text), True
 
 
 def _jobs_from_manifest(path: Path) -> dict[int, set[int]]:

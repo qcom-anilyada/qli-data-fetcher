@@ -5,12 +5,12 @@ from typing import Any
 import yaml
 
 from .models import JobData
-from .parsing import is_lava_suite, normalize_suite_name
+from .parsing import is_lava_suite, normalize_suite_name, yaml_load
 
 
 def parse_entries(text: str) -> list[dict]:
     try:
-        parsed = yaml.safe_load(text)
+        parsed = yaml_load(text)
         if isinstance(parsed, list):
             return [x for x in parsed if isinstance(x, dict)]
     except yaml.YAMLError:
@@ -20,7 +20,7 @@ def parse_entries(text: str) -> list[dict]:
         stripped = line.strip()
         if stripped.startswith("- "):
             try:
-                item = yaml.safe_load(stripped[2:])
+                item = yaml_load(stripped[2:])
                 if isinstance(item, dict):
                     rows.append(item)
             except yaml.YAMLError:
@@ -66,6 +66,22 @@ def extract_exceptions(text: str) -> str:
     return "\n".join(sorted(errors)) if errors else "(no exception/error entries)"
 
 
+def _boot_only(testcases: list[str]) -> bool:
+    return not testcases or (len(testcases) == 1 and testcases[0].casefold() == "boot")
+
+
+def needs_raw_log(status: str | None, testcases: list[str]) -> bool:
+    """Return whether build_log_rows will read the log body for this job.
+
+    A boot-only complete job gets a fixed placeholder row and any job in another
+    state gets no rows at all, so downloading the (often multi-megabyte) log for
+    those only to discard it is pure cost. Keep this in step with build_log_rows.
+    """
+    if status == "complete":
+        return not _boot_only(testcases)
+    return status == "incomplete"
+
+
 def build_log_rows(job_id: int, job: JobData | dict, testcases: list[str], raw_log: str) -> dict[str, Any]:
     if isinstance(job, JobData):
         status = job.status or "unknown"
@@ -81,8 +97,7 @@ def build_log_rows(job_id: int, job: JobData | dict, testcases: list[str], raw_l
                      len(body.splitlines()) if body else 0, device, device_type, worker))
 
     if status == "complete":
-        boot_only = not testcases or (len(testcases) == 1 and testcases[0].casefold() == "boot")
-        if boot_only:
+        if _boot_only(testcases):
             add("boot", "boot", "(boot-only job — no testcase log emitted)", "suite_log")
         else:
             suites = slice_suite_logs(raw_log)
