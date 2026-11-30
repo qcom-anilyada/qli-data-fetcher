@@ -28,49 +28,186 @@ Switch to `GITHUB_AUTH_MODE=token` and set `GITHUB_TOKEN` once the reviewed PAT 
 
 ## Modes
 
-Preview structured data without fetching raw LAVA logs or writing to a DB:
+| Mode | What it does | Writes to a database |
+|---|---|---|
+| `json` (default) | Preview structured workflow/matrix/LAVA data. No raw Qt logs. | No |
+| `ingest` | Full ingestion, including Qt logs. | Yes |
+| `logs-only` | Fetch only the Qt logs missing for already-ingested jobs. | Yes (`qt_job_log_status` and log rows) |
+| `cleanup` | Delete previously ingested runs. Dry run unless confirmed. | Yes, when confirmed |
+| `report` | Re-render `report.html` for runs that already exist. Reads nothing but the output folder. | No |
+
+## Flag reference
+
+Flags grouped by what they are for. Defaults in brackets.
+
+| Group | Flag | Meaning |
+|---|---|---|
+| **Mode** | `--mode json \| ingest \| logs-only \| cleanup \| report` | What to do \[`json`\] |
+| | `--export-json` | In `ingest` only: also write `workflow_<id>.json` before the DB transaction |
+| **What to process** | `--workflow-id <id>` | One GitHub workflow run |
+| | `--start-date YYYY-MM-DD` + `--end-date YYYY-MM-DD` | Inclusive date range in Asia/Kolkata. Both or neither |
+| | `--all-pending` | `logs-only` only: every DB job with no `qt_job_log_status` row |
+| | `--manifest <path>` | `logs-only`: a prior run directory or `workflow_<id>.json`. `report`: a run directory, a `manifest.json`, or the folder holding several run directories |
+| **Where to write** | `--backend sqlite \| mysql` | Destination database \[`sqlite`\] |
+| **Safety confirmations** | `--confirm-mysql-write` | Required for `ingest`/`logs-only` against MySQL |
+| | `--confirm-delete` | Executes `cleanup`; without it cleanup only reports counts |
+| | `--confirm-mysql-delete` | Additionally required to execute `cleanup` against MySQL |
+| **Extra output** | `--no-report` | Skip writing `report.html` at the end of the run |
+| | `--output-dir <path>` | Where run directories are created \[`output/`\] |
+| **Environment** | `--env-file <path>` | Settings file to load \[`.env`\] |
+
+`--workflow-id` and `--all-pending` are mutually exclusive at the argparse level, so combining them fails before any validation message below.
+
+## Selector matrix
+
+Each mode accepts a fixed set of selectors, and all but `report` need exactly one.
+
+| Mode | `--workflow-id` | date range | `--all-pending` | `--manifest` | How many |
+|---|---|---|---|---|---|
+| `json` | yes | yes | no | no | exactly one |
+| `ingest` | yes | yes | no | no | exactly one |
+| `logs-only` | yes | yes | yes | yes | exactly one |
+| `cleanup` | yes | yes | no | no | exactly one |
+| `report` | no | no | no | yes | `--manifest` only |
+
+## Examples
+
+Every line below is a valid combination. `--backend sqlite`, `--output-dir output`, and `--env-file .env` are the defaults and may be omitted; they are spelled out where they matter.
+
+### Preview — `--mode json`
 
 ```powershell
+# One workflow run, structured data only, no DB write and no Qt logs.
 python -m qli_data_fetcher --mode json --workflow-id 42553063114
+
+# A date range.
 python -m qli_data_fetcher --mode json --start-date 2026-11-01 --end-date 2026-11-10
+
+# Put the run directory somewhere other than output/.
+python -m qli_data_fetcher --mode json --workflow-id 42553063114 --output-dir D:\qli-runs
+
+# Use a different settings file (separate token or destination).
+python -m qli_data_fetcher --mode json --workflow-id 42553063114 --env-file .env.staging
+
+# Skip report.html for this run.
+python -m qli_data_fetcher --mode json --start-date 2026-11-01 --end-date 2026-11-10 --no-report
 ```
 
-Test full ingestion locally, including real SQLite writes and Qt logs:
+`--backend` is accepted in `json` mode but unused: nothing is written to a database.
+
+### Ingest to SQLite — `--mode ingest --backend sqlite`
 
 ```powershell
+# One run, DB write only.
 python -m qli_data_fetcher --mode ingest --backend sqlite --workflow-id 42553063114
-# Also save the structured JSON snapshot before the database transaction:
+
+# A date range.
+python -m qli_data_fetcher --mode ingest --backend sqlite --start-date 2026-11-23 --end-date 2026-11-24
+
+# Also keep the JSON snapshot, written before the DB transaction.
 python -m qli_data_fetcher --mode ingest --backend sqlite --workflow-id 42553063114 --export-json
+python -m qli_data_fetcher --mode ingest --backend sqlite --start-date 2026-11-23 --end-date 2026-11-24 --export-json
+
+# No report.html.
+python -m qli_data_fetcher --mode ingest --backend sqlite --workflow-id 42553063114 --no-report
 ```
 
-Use `--mode json` for preview-only output, `--mode ingest --export-json` for both a JSON snapshot and destination writes, or `--mode ingest` alone for database-only ingestion.
+### Ingest to MySQL — `--mode ingest --backend mysql`
 
-For the original MySQL database, refetch source data and skip any run IDs already present. MySQL writes require an explicit confirmation:
+Refetches source data and skips any run ID already present. Omitting `--confirm-mysql-write` is a hard argument error, not a silent no-op.
 
 ```powershell
+# One run.
 python -m qli_data_fetcher --mode ingest --backend mysql --workflow-id 42553063114 --confirm-mysql-write
+
+# A date range.
+python -m qli_data_fetcher --mode ingest --backend mysql --start-date 2026-11-23 --end-date 2026-11-24 --confirm-mysql-write
+
+# With the JSON snapshot as well.
+python -m qli_data_fetcher --mode ingest --backend mysql --workflow-id 42553063114 --confirm-mysql-write --export-json
 ```
 
-Fetch only missing Qt logs for already-ingested runs, a date range, all pending jobs, or a prior JSON export:
+### Logs only — `--mode logs-only`
+
+Fills in Qt logs for jobs already in the destination. Existing `qt_job_log_status` rows — including error rows — are skipped.
 
 ```powershell
+# All four selectors, against SQLite.
 python -m qli_data_fetcher --mode logs-only --backend sqlite --workflow-id 42553063114
+python -m qli_data_fetcher --mode logs-only --backend sqlite --start-date 2026-11-23 --end-date 2026-11-24
 python -m qli_data_fetcher --mode logs-only --backend sqlite --all-pending
-python -m qli_data_fetcher --mode logs-only --backend sqlite --manifest output\<timestamp>
+python -m qli_data_fetcher --mode logs-only --backend sqlite --manifest output\20261126T154025+0530
+
+# --manifest also accepts a single exported snapshot.
+python -m qli_data_fetcher --mode logs-only --backend sqlite --manifest output\20261126T154025+0530\workflow_42553063114.json
+
+# Against MySQL, each selector needs the write confirmation.
+python -m qli_data_fetcher --mode logs-only --backend mysql --all-pending --confirm-mysql-write
+python -m qli_data_fetcher --mode logs-only --backend mysql --workflow-id 42553063114 --confirm-mysql-write
 ```
 
-Cleanup is a dry run by default. Review its per-table counts, blocked runs, and retained shared jobs before confirming:
+### Cleanup — `--mode cleanup`
+
+A dry run by default. Review the per-table counts, blocked runs, and retained shared jobs before confirming.
 
 ```powershell
+# SQLite dry run, by id and by range.
+python -m qli_data_fetcher --mode cleanup --backend sqlite --workflow-id 42553063114
 python -m qli_data_fetcher --mode cleanup --backend sqlite --start-date 2026-11-01 --end-date 2026-11-05
+
+# SQLite, execute.
 python -m qli_data_fetcher --mode cleanup --backend sqlite --workflow-id 42553063114 --confirm-delete
+
+# MySQL dry run needs no confirmation: nothing is deleted.
+python -m qli_data_fetcher --mode cleanup --backend mysql --workflow-id 42553063114
+
+# MySQL, execute: both confirmations are required.
+python -m qli_data_fetcher --mode cleanup --backend mysql --workflow-id 42553063114 --confirm-delete --confirm-mysql-delete
 ```
 
-MySQL cleanup additionally requires `--confirm-mysql-delete`. Cleanup leaves `sync_log`, `test_analysis`, and `premerge_axiom_result` untouched. Runs referenced by existing `premerge_axiom_result` rows and jobs referenced by `test_analysis` or another workflow are retained and reported.
+Cleanup leaves `sync_log`, `test_analysis`, and `premerge_axiom_result` untouched. Runs referenced by existing `premerge_axiom_result` rows and jobs referenced by `test_analysis` or another workflow are retained and reported.
+
+### Report — `--mode report`
+
+Re-renders `report.html` from files a run already wrote. No settings, no credentials, no database, and no new run directory.
+
+```powershell
+# One run directory.
+python -m qli_data_fetcher --mode report --manifest output\20261126T154025+0530
+
+# The manifest file itself; the run directory is inferred.
+python -m qli_data_fetcher --mode report --manifest output\20261126T154025+0530\manifest.json
+
+# Every run directory under output/.
+python -m qli_data_fetcher --mode report --manifest output
+```
+
+## Invalid combinations
+
+These fail with exit code 2 before any work starts. The message is quoted so an argument error is recognisable without rereading the validator.
+
+| Combination | Message |
+|---|---|
+| `--export-json` outside `ingest` | `--export-json is only valid with --mode ingest` |
+| Only one of `--start-date` / `--end-date` | `--start-date and --end-date must be supplied together` |
+| `--start-date` after `--end-date` | `--start-date must be on or before --end-date` |
+| A date that is not `YYYY-MM-DD` | `Invalid date: '2026-13-01'; use YYYY-MM-DD` |
+| `--all-pending` or `--manifest` in `json`/`ingest` | `json/ingest modes require --workflow-id or a complete date range` |
+| No selector in `json`/`ingest` | `json/ingest mode requires --workflow-id or --start-date and --end-date` |
+| Zero or two or more selectors in `logs-only` | `logs-only requires exactly one of --workflow-id, a date range, --all-pending, or --manifest` |
+| `--all-pending` or `--manifest` in `cleanup` | `cleanup requires --workflow-id or a complete date range` |
+| No selector in `cleanup` | `cleanup requires --workflow-id or --start-date and --end-date` |
+| MySQL `ingest`/`logs-only` without the confirmation | `MySQL writes require --confirm-mysql-write` |
+| MySQL `cleanup --confirm-delete` without the second confirmation | `Executing MySQL cleanup also requires --confirm-mysql-delete` |
+| `report` without `--manifest` | `report mode requires --manifest with a run directory, a manifest.json, or the output folder holding several run directories` |
+| `report` with `--workflow-id`, `--all-pending`, or a date range | `report mode takes only --manifest; it re-renders runs that already exist instead of selecting new work` |
+| `--workflow-id` together with `--all-pending` | `argument --all-pending: not allowed with argument --workflow-id` |
 
 ## Output
 
-Each invocation creates a timestamped directory under `output/` containing `execution.log` and `manifest.json`; `failed_corrupted_workflows.jsonl` is added when a workflow/job/cell issue is found. JSON preview mode and `--export-json` write one `workflow_<id>.json` per selected run. The JSON includes structured workflow/matrix/LAVA data and a deferred placeholder for Qt logs; it never contains raw log text.
+Each invocation creates a timestamped directory under `output/` containing `execution.log`, `manifest.json`, and `report.html`; `failed_corrupted_workflows.jsonl` is added when a workflow/job/cell issue is found. JSON preview mode and `--export-json` write one `workflow_<id>.json` per selected run. The JSON includes structured workflow/matrix/LAVA data and a deferred placeholder for Qt logs; it never contains raw log text.
+
+`report.html` tracks the run step by step: what each step was for, whether it succeeded, how long it took, what it selected, what it skipped and why, what it wrote, and what went wrong. It is a single self-contained file — no network, no dependency, no server — so double-clicking it works offline. Large tables are capped for display, and every cap is listed on the page; the full uncapped data stays in `manifest.json`, `failed_corrupted_workflows.jsonl`, and `workflow_<id>.json`. Pass `--no-report` to skip it, or re-render it later with `--mode report`.
 
 The runner is insert-only at the workflow level. If `workflow_run.run_id` already exists in the selected destination, it logs `already_ingested` and skips the run without fetching its artifacts/LAVA details or overwriting rows. Existing `qt_job_log_status` rows—including errors—are also skipped in logs-only mode.
 

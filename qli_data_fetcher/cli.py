@@ -15,7 +15,8 @@ def parser() -> argparse.ArgumentParser:
         prog="qli-data-fetcher",
         description="Fetch QLI workflow/LAVA data to JSON, local SQLite, or the configured MySQL DB.",
     )
-    p.add_argument("--mode", choices=("json", "ingest", "logs-only", "cleanup"), default="json")
+    p.add_argument("--mode", choices=("json", "ingest", "logs-only", "cleanup", "report"),
+                   default="json")
     p.add_argument("--export-json", action="store_true",
                    help="In ingest mode, also save the structured JSON snapshot for each workflow.")
     p.add_argument("--backend", choices=("sqlite", "mysql"), default="sqlite")
@@ -26,6 +27,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--start-date", help="Inclusive date in Asia/Kolkata, YYYY-MM-DD")
     p.add_argument("--end-date", help="Inclusive date in Asia/Kolkata, YYYY-MM-DD")
     p.add_argument("--manifest", type=Path, help="JSON workflow file, JSON manifest, or output folder for logs-only mode")
+    p.add_argument("--no-report", action="store_true",
+                   help="Skip writing report.html at the end of the run.")
     p.add_argument("--confirm-mysql-write", action="store_true",
                    help="Required for ingestion/log writes against the original MySQL database.")
     p.add_argument("--confirm-delete", action="store_true",
@@ -59,6 +62,13 @@ def _validate(args, p: argparse.ArgumentParser) -> None:
             p.error("cleanup requires --workflow-id or a complete date range")
         if args.workflow_id is None and not has_range:
             p.error("cleanup requires --workflow-id or --start-date and --end-date")
+    elif args.mode == "report":
+        if args.manifest is None:
+            p.error("report mode requires --manifest with a run directory, a manifest.json, "
+                    "or the output folder holding several run directories")
+        if args.workflow_id is not None or args.all_pending or has_range:
+            p.error("report mode takes only --manifest; it re-renders runs that already exist "
+                    "instead of selecting new work")
     if args.backend == "mysql" and args.mode in {"ingest", "logs-only"} and not args.confirm_mysql_write:
         p.error("MySQL writes require --confirm-mysql-write")
     if args.backend == "mysql" and args.mode == "cleanup" and args.confirm_delete and not args.confirm_mysql_delete:
@@ -77,12 +87,26 @@ def main(argv: list[str] | None = None) -> int:
     args = command.parse_args(argv)
     _validate(args, command)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+
+    # Re-rendering an existing run needs no settings, no credentials and no
+    # destination, and must not create an output directory of its own.
+    if args.mode == "report":
+        from .report import render_report_tree, resolve_run_dir
+        try:
+            for path in render_report_tree(resolve_run_dir(args.manifest)):
+                print(f"Report written: {path}")
+            return 0
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
     try:
         settings = Settings.load(args.env_file)
         output = RunOutput(args.output_dir)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    output.report_enabled = not args.no_report
     try:
         return execute(args, settings, output)
     except KeyboardInterrupt:

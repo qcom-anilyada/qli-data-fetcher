@@ -34,6 +34,7 @@ class RunOutput:
         self.logger.addHandler(file_handler)
         self.logger.addHandler(stream_handler)
         self.failure_file = path / "failed_corrupted_workflows.jsonl"
+        self.report_enabled = True
 
     @contextmanager
     def node(self, name: str, run_id: int | None = None):
@@ -83,6 +84,19 @@ class RunOutput:
         self.logger.info("MANIFEST path=%s", manifest_path)
         for handler in list(self.logger.handlers):
             handler.flush()
+        # Rendered last, once the manifest is on disk and the log is flushed, so
+        # the report reads a complete run and a fault in the renderer can never
+        # cost manifest.json. Exception rather than BaseException, so a second
+        # Ctrl-C during rendering still escapes.
+        if self.report_enabled:
+            try:
+                from . import report
+                self.logger.info("REPORT path=%s",
+                                 report.render_report(self.path, manifest=self.manifest))
+            except Exception as exc:
+                self.logger.warning("REPORT skipped: %s: %s", type(exc).__name__, exc)
+            for handler in list(self.logger.handlers):
+                handler.flush()
 
     def close(self):
         for handler in list(self.logger.handlers):
