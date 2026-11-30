@@ -12,7 +12,8 @@ def settings_for(path: Path) -> Settings:
         lava_host="lava.infra.foundries.io", lava_ssl_verify=True,
         sqlite_path=path, mysql_host="", mysql_port=3306, mysql_user="",
         mysql_password="", mysql_database="apt_qli",
-        lava_workers=2, expected_master_distros=("qcom-distro",),
+        lava_workers=2, lava_log_workers=2,
+        expected_master_distros=("qcom-distro",),
         expected_wrynose_distros=(),
     )
 

@@ -195,6 +195,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
             node["counts"] = {"requested_jobs": len(job_ids),
                               "successful_jobs": sum(not j.error for j in jobs.values()),
                               "failed_jobs": sum(bool(j.error) for j in jobs.values()),
+                              "workers": settings.lava_workers,
                               **_duration_summary(job_fetch_seconds)}
             node["lava_rpc"] = lava_rpc_metrics
 
@@ -280,7 +281,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                     for cell in distro.cells:
                         if cell.lava_job_id in used_jobs:
                             names_by_job.setdefault(cell.lava_job_id, set()).add(cell.test_name)
-                with ThreadPoolExecutor(max_workers=settings.lava_workers) as pool:
+                with ThreadPoolExecutor(max_workers=settings.lava_log_workers) as pool:
                     futures = {}
                     for jid in sorted(used_jobs):
                         job = jobs.get(jid)
@@ -310,6 +311,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                                            str(exc), job_id=jid)
             node["counts"] = {"jobs": len(qt_payloads),
                               "errors": sum(p.get("fetch_status") == "error" for p in qt_payloads.values()),
+                              "workers": settings.lava_log_workers,
                               **_duration_summary(log_fetch_seconds)}
 
         already_ingested = False
@@ -353,7 +355,9 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
 
     output.finish(mode=args.mode, backend=getattr(args, "backend", None),
                   selected=len(runs), processed=processed, failed=failed,
-                  skipped_already_ingested=skipped_existing)
+                  skipped_already_ingested=skipped_existing,
+                  lava_workers=settings.lava_workers,
+                  lava_log_workers=settings.lava_log_workers)
     return 1 if failed else 0
 
 
@@ -501,7 +505,8 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
     lava = LavaClient(settings)
     completed = errors = skipped = 0
     with output.node("N3_fetch_and_store_Qt_logs") as node:
-        with ThreadPoolExecutor(max_workers=settings.lava_workers) as pool:
+        # Log fetching, so it uses the log pool rather than the metadata pool.
+        with ThreadPoolExecutor(max_workers=settings.lava_log_workers) as pool:
             futures = {}
             for jid, testcases in work.items():
                 context = contexts.get(jid, {})
@@ -524,9 +529,11 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
                 except Exception as exc:
                     errors += 1
                     output.failure(0, "logs-only", "qt_log_store_error", "N3_fetch_and_store_Qt_logs", str(exc), job_id=jid)
-        node["counts"] = {"jobs_selected": len(work), "written": completed, "skipped": skipped, "errors": errors}
+        node["counts"] = {"jobs_selected": len(work), "written": completed, "skipped": skipped,
+                          "errors": errors, "workers": settings.lava_log_workers}
     output.finish(mode="logs-only", backend=args.backend, jobs_selected=len(work),
-                  jobs_written=completed, jobs_skipped=skipped, errors=errors)
+                  jobs_written=completed, jobs_skipped=skipped, errors=errors,
+                  lava_log_workers=settings.lava_log_workers)
     return 1 if errors else 0
 
 

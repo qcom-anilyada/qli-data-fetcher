@@ -26,6 +26,27 @@ gh api user --jq .login
 
 Switch to `GITHUB_AUTH_MODE=token` and set `GITHUB_TOKEN` once the reviewed PAT is ready. TLS verification remains enabled.
 
+## LAVA concurrency
+
+Two independent thread pools talk to LAVA, sized by two environment variables. Leave both blank to use the measured defaults. Both are clamped to `1..64`.
+
+| Variable | Pool | Default | Scales with concurrency |
+|---|---|---|---|
+| `MAX_WORKERS_LAVA` | Job metadata (`N5_fetch_LAVA_data`, and the matching step in `logs-only`) | 16 | Yes — latency-bound |
+| `MAX_WORKERS_LAVA_LOGS` | Qt log download (`N8_fetch_Qt_logs`) | 8 | No — bandwidth-bound |
+
+Workers block on sockets rather than using cores, so neither is bounded by the local core count; the LAVA API and the network link are the limits. Measured on one 130-job workflow:
+
+| Workers | Metadata | Qt logs |
+|---|---|---|
+| 8 | 32.8 s | 142 s |
+| 16 | 18.7 s | 171 s |
+| 32 | 16.6 s | not measured |
+
+Metadata is many small XML-RPC round trips, so concurrency hides the latency and the knee sits near 16; past that, gains are under 15% while per-job latency triples. Log download moves large payloads over one link, so extra workers only divide the same bandwidth — at 16 workers the per-job median went from 8.8 s to 22.7 s and the total got worse. Raise `MAX_WORKERS_LAVA_LOGS` only if you measure a gain on your own link. Each step publishes the worker count it used in `report.html`, so a change is visible in the next run report.
+
+Lower either value if the LAVA API starts refusing or timing out requests.
+
 ## Modes
 
 | Mode | What it does | Writes to a database |

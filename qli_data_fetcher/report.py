@@ -144,6 +144,7 @@ COUNT_LABELS = {
     "unique_jobs": "distinct LAVA jobs",
     "unmapped": "runs with no pull request",
     "unresolved_cells": "cells left unresolved",
+    "workers": "parallel workers",
     "written": "logs written",
     "_value": "value",
     "_items": "items",

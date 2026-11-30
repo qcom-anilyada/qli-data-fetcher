@@ -8,13 +8,36 @@ from dotenv import load_dotenv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MAX_LAVA_WORKERS = 8
+
+# LAVA concurrency. Both pools are bounded by the LAVA API rather than by this
+# machine: a worker spends its time blocked on a socket, not on a core, so the
+# local core count is not the useful limit and is deliberately not consulted.
+#
+# The two pools do different work and do not scale alike. Measured on one
+# workflow of 130 jobs:
+#
+#   metadata (XML-RPC round trips, N5)   8 -> 32.8s   16 -> 18.7s   32 -> 16.6s
+#   Qt logs  (log payload download, N8)  8 -> 142s    16 -> 171s
+#
+# Metadata is latency-bound, so concurrency hides the round trips and the knee
+# sits near 16. Log fetching is bandwidth-bound: past 8 workers the same pipe
+# is divided more ways, per-job latency triples, and total time gets worse.
+LAVA_WORKER_CEILING = 64
+DEFAULT_LAVA_WORKERS = 16
+DEFAULT_LAVA_LOG_WORKERS = 8
 
 
 def _bool(value: str | None, default: bool = True) -> bool:
     if value is None or not value.strip():
         return default
     return value.strip().casefold() not in {"0", "false", "no", "off"}
+
+
+def _workers(value: str | None, default: int) -> int:
+    """Clamp a worker-count setting to 1..LAVA_WORKER_CEILING."""
+    if value is None or not value.strip():
+        return min(LAVA_WORKER_CEILING, max(1, default))
+    return min(LAVA_WORKER_CEILING, max(1, int(value)))
 
 
 def _csv(value: str | None) -> tuple[str, ...]:
@@ -36,6 +59,7 @@ class Settings:
     mysql_password: str
     mysql_database: str
     lava_workers: int
+    lava_log_workers: int
     expected_master_distros: tuple[str, ...]
     expected_wrynose_distros: tuple[str, ...]
 
@@ -61,10 +85,9 @@ class Settings:
             mysql_user=os.getenv("DB_USER", "").strip(),
             mysql_password=os.getenv("DB_PASSWORD", ""),
             mysql_database=os.getenv("DB_NAME", "apt_qli").strip(),
-            lava_workers=min(
-                MAX_LAVA_WORKERS,
-                max(1, int(os.getenv("MAX_WORKERS_LAVA", "8"))),
-            ),
+            lava_workers=_workers(os.getenv("MAX_WORKERS_LAVA"), DEFAULT_LAVA_WORKERS),
+            lava_log_workers=_workers(os.getenv("MAX_WORKERS_LAVA_LOGS"),
+                                      DEFAULT_LAVA_LOG_WORKERS),
             expected_master_distros=_csv(os.getenv(
                 "EXPECTED_DISTROS_MASTER",
                 "nodistro,qcom-distro,qcom-distro_linux-qcom-6.18",
