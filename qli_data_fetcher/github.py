@@ -11,6 +11,7 @@ import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import timezone
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
@@ -18,7 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .config import Settings
+from .config import Settings, ist_bounds, parse_instant
 from .parsing import SummaryError, distro_from_job_name, parse_summary
 
 
@@ -202,12 +203,17 @@ class GitHubClient:
         return self.get(f"/repos/{OWNER}/{REPO}/actions/runs/{run_id}")
 
     def workflow_runs(self, start_date: str, end_date: str) -> list[dict]:
+        # Spelled out as instants, not as bare dates: GitHub reads a bare date
+        # in `created` as UTC, which would shift an Asia/Kolkata window by
+        # 5h30m at both edges. See config.ist_bounds.
+        low, high = ist_bounds(start_date, end_date)
+        created = f"{low.isoformat()}..{high.isoformat()}"
         combined = []
         for workflow in ("test-pr.yml", "test-pr-wrynose.yml"):
             try:
                 runs = self._pages(
                     f"/repos/{OWNER}/{REPO}/actions/workflows/{workflow}/runs",
-                    "workflow_runs", {"created": f"{start_date}..{end_date}"},
+                    "workflow_runs", {"created": created},
                 )
             except (requests.HTTPError, GitHubError) as exc:
                 not_found = getattr(exc.response, "status_code", None) == 404
@@ -253,6 +259,7 @@ class GitHubClient:
 
     def pull_requests_updated(self, start_date: str, end_date: str) -> list[dict]:
         path = f"/repos/{OWNER}/{REPO}/pulls"
+        low, high = ist_bounds(start_date, end_date)
         result: list[dict] = []
         page = 1
         while True:
@@ -264,11 +271,17 @@ class GitHubClient:
                 raise GitHubError("Unexpected pull-request list response")
             older_than_range = False
             for pr in batch:
-                updated = str(pr.get("updated_at", ""))[:10]
-                if updated < start_date:
+                # updated_at is UTC and the range is Asia/Kolkata, so the two
+                # are compared as instants. Comparing date prefixes instead
+                # both dropped PRs inside the window and, worse, tripped the
+                # early exit below on a PR that was still in range.
+                updated = parse_instant(pr.get("updated_at"))
+                if updated is None:
+                    continue
+                if updated < low:
                     older_than_range = True
                     break
-                if updated <= end_date:
+                if updated <= high:
                     result.append(pr)
             if older_than_range or len(batch) < 100:
                 return result
@@ -287,7 +300,13 @@ class GitHubClient:
         # timeline. Search those comments once before walking PRs and fetching
         # each PR's comment pages individually.
         unresolved = set(wanted)
-        since = f"{start_date}T00:00:00Z"
+        # `since` is UTC, so it is derived from the window's IST lower bound
+        # rather than from the date string. Taking the date verbatim started the
+        # scan 5h30m late and missed the bot comments for every run triggered in
+        # the early hours of the first IST day, which then fell through to the
+        # much slower per-PR comment walk.
+        since = ist_bounds(start_date, end_date)[0].astimezone(
+            timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             comments = self.repo_comments_since(since)
             runs_by_issue: dict[int, set[int]] = {}

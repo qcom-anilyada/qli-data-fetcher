@@ -35,10 +35,17 @@ class RunOutput:
         self.logger.addHandler(stream_handler)
         self.failure_file = path / "failed_corrupted_workflows.jsonl"
         self.report_enabled = True
+        # Set by the pipeline once a destination exists. node() is the one hook
+        # that wraps every unit of work in every mode, so attaching the tracker
+        # here is what keeps sync_progress current without a second call site
+        # per step. None means nothing is being tracked.
+        self.tracker = None
 
     @contextmanager
     def node(self, name: str, run_id: int | None = None):
         started = perf_counter()
+        if self.tracker is not None:
+            self.tracker.step(name, run_id)
         self.logger.info("NODE START name=%s run_id=%s", name, run_id if run_id is not None else "-")
         entry = {"node": name, "run_id": run_id, "status": "ok", "started_at_ist": datetime.now(IST).isoformat()}
         try:

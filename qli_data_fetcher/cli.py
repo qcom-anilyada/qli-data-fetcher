@@ -8,6 +8,7 @@ from pathlib import Path
 from .config import PROJECT_ROOT, Settings
 from .pipeline import execute
 from .runlog import RunOutput
+from .synctrack import MODES
 
 
 def parser() -> argparse.ArgumentParser:
@@ -35,6 +36,14 @@ def parser() -> argparse.ArgumentParser:
                    help="Execute cleanup; without this flag cleanup only reports counts.")
     p.add_argument("--confirm-mysql-delete", action="store_true",
                    help="Additional confirmation required for MySQL cleanup.")
+    p.add_argument("--sync-tracking", choices=MODES, default="auto",
+                   help="Which tracking table records this run. manual writes sync_progress, "
+                        "scheduled writes sync_log, off writes neither; auto picks scheduled "
+                        "only when running inside GitHub Actions.")
+    p.add_argument("--allow-schema-migration", action="store_true",
+                   help="Permit the one DDL this tool can issue: adding test_result.known_issue_url "
+                        "when the destination lacks it. Without this flag the column is omitted "
+                        "from inserts and the production schema is left untouched.")
     p.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "output")
     p.add_argument("--env-file", type=Path, default=PROJECT_ROOT / ".env")
     return p

@@ -117,7 +117,8 @@ h3 { font-size: 13px; margin: 18px 0 6px; color: var(--muted);
 .pill.partial, .pill.partial_data { color: var(--warn); }
 .pill.blocked { color: var(--blocked); }
 .pill.incomplete { color: var(--warn); }
-.pill.skipped_already_ingested, .pill.already_ingested, .pill.skipped { color: var(--skip); }
+.pill.skipped_already_ingested, .pill.already_ingested, .pill.skipped,
+.pill.skipped_in_progress { color: var(--skip); }
 .pill.ingested { color: var(--ok); }
 .pill.not-reached, .pill.not-taken { color: var(--muted); }
 .pill.interrupted { color: var(--warn); }
@@ -224,7 +225,8 @@ svg.chart .f-ok { fill: var(--ok); }
 svg.chart .f-error, svg.chart .f-failed { fill: var(--err); }
 svg.chart .f-partial, svg.chart .f-partial_data, svg.chart .f-incomplete { fill: var(--warn); }
 svg.chart .f-blocked { fill: var(--blocked); }
-svg.chart .f-skipped_already_ingested, svg.chart .f-already_ingested { fill: var(--skip); }
+svg.chart .f-skipped_already_ingested, svg.chart .f-already_ingested,
+svg.chart .f-skipped_in_progress { fill: var(--skip); }
 svg.chart .f-ingested { fill: var(--ok); }
 svg.chart .f-default { fill: var(--accent); }
 .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; margin-top: 6px; }

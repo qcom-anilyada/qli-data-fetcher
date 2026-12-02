@@ -41,7 +41,8 @@ MAX_WORKFLOW_FILE_BYTES = 64 * 1024 * 1024
 # Statuses that end a workflow's journey through the pipeline. "json_exported"
 # is deliberately absent: it is a flag on an otherwise ongoing run, so a
 # successful --export-json ingest emits both it and "ingested" for one run id.
-TERMINAL_EVENTS = ("ingested", "failed", "partial_data", "already_ingested")
+TERMINAL_EVENTS = ("ingested", "failed", "partial_data", "already_ingested",
+                   "skipped_in_progress")
 
 KNOWN_NODE_KEYS = frozenset((
     "node", "run_id", "status", "started_at_ist", "finished_at_ist",
@@ -65,7 +66,8 @@ STEP_PURPOSE = {
     "N0_destination_schema_preflight":
         "Check the destination database has the schema this run needs.",
     "N1_select_workflows":
-        "Decide which workflow runs this run will process, and drop the ones already ingested.",
+        "Decide which workflow runs this run will process, and drop the ones already "
+        "ingested or still running on GitHub.",
     "N2_resolve_PR_associations":
         "Map every selected workflow run to the pull request that triggered it.",
     "N2_map_PR_to_workflow":
@@ -114,6 +116,7 @@ COUNT_LABELS = {
     "errors": "errors",
     "exported": "JSON snapshot written",
     "failed_jobs": "jobs that failed to fetch",
+    "in_progress": "still running on GitHub, skipped",
     "jobs": "jobs",
     "jobs_pending": "jobs awaiting logs",
     "jobs_selected": "jobs selected",
@@ -393,6 +396,7 @@ def _decisions(node_name, status, counts, extra):
 
     pairs = (
         ("already_ingested", "workflow run(s) skipped as already ingested."),
+        ("in_progress", "workflow run(s) skipped as still running; a later run picks them up."),
         ("unmapped", "workflow run(s) had no pull request."),
         ("candidate_jobs", "extra candidate LAVA job(s) had to be probed."),
         ("failed_jobs", "LAVA job(s) could not be fetched."),
@@ -969,7 +973,20 @@ def _skipped_rows(events, steps):
     """Everything the run decided not to do, with the reason."""
     rows = []
     for event in events:
-        if not isinstance(event, dict) or event.get("status") != "already_ingested":
+        if not isinstance(event, dict):
+            continue
+        status = event.get("status")
+        if status == "skipped_in_progress":
+            rows.append({
+                "kind": "still running",
+                "run_id": event.get("run_id"),
+                "workflow_file": event.get("workflow_file"),
+                "phase": "selection (before fetching)",
+                "reason": event.get("reason") or "GitHub has not finished this run",
+                "at_ist": event.get("at_ist"),
+            })
+            continue
+        if status != "already_ingested":
             continue
         run_id = event.get("run_id")
         if "skipped_nodes" in event:

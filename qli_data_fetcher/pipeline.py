@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from .config import Settings
+from .config import Settings, ist_day
 from .github import GitHubClient, IncompleteRunError, make_pr_record, make_run_record
 from .lava import LavaClient
 from .models import Cell, DistroData, JobData, WorkflowData
@@ -15,6 +15,31 @@ from .parsing import plain
 from .qtlogs import build_log_rows, error_log_payload, needs_raw_log
 from .runlog import RunOutput
 from .storage import AlreadyIngested, Store
+from .synctrack import SyncTracker, tracker_for
+
+# Nodes a single workflow runs on the happy path, used only to scale
+# progress_pct. Over-running it is harmless: the percentage is capped below 100
+# until the run actually finishes.
+NODES_PER_RUN = 8
+
+
+def _is_finished(run: dict) -> bool:
+    """Whether GitHub is done with this run.
+
+    A queued or in-progress run has no result to store: its matrix is partly
+    filled, its summary artifact may not be published yet, and
+    `workflow_run.conclusion` would be NULL. Because ingestion is insert-only
+    and run-id guarded, storing it now would freeze that half state forever --
+    a later pass would see the run id and skip it. Leaving it unselected is
+    what lets the next pass over the same window pick it up complete.
+    """
+    status = str(run.get("status") or "").casefold()
+    conclusion = str(run.get("conclusion") or "").casefold()
+    # conclusion is the authoritative signal -- it is NULL for everything
+    # GitHub has not finished, and set for cancelled and failed runs, which are
+    # finished and still worth storing. status is checked too, and an absent
+    # status is accepted because a stored snapshot may not carry the field.
+    return status in {"completed", ""} and bool(conclusion)
 
 
 def execute(args, settings: Settings, output: RunOutput) -> int:
@@ -28,13 +53,64 @@ def execute(args, settings: Settings, output: RunOutput) -> int:
 
 
 def _ingest(args, settings: Settings, output: RunOutput) -> int:
+    """Open the tracking row, run the ingest, and close the row on every path.
+
+    The tracking row is opened before the first unit of work and closed in a
+    finally, so a crashed run leaves an `error` row rather than one stuck at
+    `running` forever.
+    """
     store = None
     if args.mode == "ingest":
         store = Store(args.backend, settings)
         with output.node("N0_destination_schema_preflight") as node:
-            store.ensure_schema()
-            node["counts"] = {"backend": args.backend, "known_issue_url": "present"}
+            node["counts"] = store.ensure_schema(
+                allow_migration=getattr(args, "allow_schema_migration", False))
+    tracker = tracker_for(store, getattr(args, "sync_tracking", None), output.logger)
+    output.tracker = tracker
+    counters: dict = {"runs_synced": 0, "prs_synced": 0, "tables_synced": 0, "jobs_triaged": 0}
+    tracker.start(args.start_date, args.end_date)
+    try:
+        code = _ingest_runs(args, settings, output, store, tracker, counters)
+    except BaseException as exc:
+        tracker.finish("error", counters, "{}: {}".format(type(exc).__name__, exc))
+        raise
+    failed = int(counters.pop("_failed", 0))
+    unmapped = int(counters.pop("_unmapped", 0))
+    tracker.finish(*_outcome(counters, failed, unmapped))
+    return code
 
+
+def _outcome(counters: dict, failed: int, unmapped: int) -> tuple:
+    """Turn the run tally into (status, counters, error_msg, detail) for tracking.
+
+    A sync that ingested what it could is a successful sync, even though some
+    runs in the window were unusable; only a sync that hit failures and ingested
+    nothing is an error. Without that distinction every tracking row would read
+    `error`, because most of a normal day's selected runs have no PR
+    association. The per-run detail lives in report.html and
+    failed_corrupted_workflows.jsonl either way.
+    """
+    synced = int(counters.get("runs_synced", 0) or 0)
+    notes = []
+    if unmapped:
+        notes.append("{} run(s) skipped: no PR association".format(unmapped))
+    other = max(0, failed - unmapped)
+    if other:
+        notes.append("{} workflow(s) failed; see failed_corrupted_workflows.jsonl".format(other))
+    ok = synced > 0 or not failed
+    summary = "Sync complete - {} runs, {} PRs, {} distro tables".format(
+        synced, counters.get("prs_synced", 0), counters.get("tables_synced", 0))
+    if notes:
+        summary = "{} ({})".format(summary, "; ".join(notes))
+    if ok:
+        # error_msg stays empty on a successful sync: the dashboard renders it
+        # as a failure reason, and these notes are not one.
+        return ("ok", counters, None, summary)
+    return ("error", counters, "; ".join(notes) or "Sync failed with nothing ingested", None)
+
+
+def _ingest_runs(args, settings: Settings, output: RunOutput, store: Store | None,
+                 tracker: SyncTracker, counters: dict) -> int:
     if args.mode == "ingest" and args.workflow_id is not None and store.has_run(args.workflow_id):
         with output.node("N1_select_workflows") as node:
             output.event("already_ingested", args.workflow_id, backend=args.backend,
@@ -47,38 +123,63 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
     settings.require_github()
     github = GitHubClient(settings)
     skipped_existing = 0
+    skipped_running = 0
     with output.node("N1_select_workflows") as node:
         if args.workflow_id is not None:
             runs = [github.run_by_id(args.workflow_id)]
             runs[0]["_workflow_file"] = _workflow_file(runs[0])
         else:
             runs = github.workflow_runs(args.start_date, args.end_date)
-            if store:
-                pending = []
-                for run in runs:
-                    if store.has_run(int(run["id"])):
-                        skipped_existing += 1
-                        output.event("already_ingested", int(run["id"]), backend=args.backend,
-                                     workflow_file=run.get("_workflow_file"),
-                                     skipped_nodes=["PR lookup", "artifacts", "LAVA", "DB writes"])
-                    else:
-                        pending.append(run)
-                runs = pending
-        node["counts"] = {"selected_runs": len(runs), "already_ingested": skipped_existing}
+        # Unfinished runs are dropped in every mode, so --mode json stays an
+        # honest preview of what an ingest of the same window would select.
+        pending = []
+        for run in runs:
+            if _is_finished(run):
+                pending.append(run)
+                continue
+            skipped_running += 1
+            output.event("skipped_in_progress", int(run["id"]),
+                         workflow_file=run.get("_workflow_file"),
+                         run_status=run.get("status"), conclusion=run.get("conclusion"),
+                         reason="GitHub has not finished this run; a later pass will pick it up")
+        runs = pending
+        if store and args.workflow_id is None:
+            pending = []
+            for run in runs:
+                if store.has_run(int(run["id"])):
+                    skipped_existing += 1
+                    output.event("already_ingested", int(run["id"]), backend=args.backend,
+                                 workflow_file=run.get("_workflow_file"),
+                                 skipped_nodes=["PR lookup", "artifacts", "LAVA", "DB writes"])
+                else:
+                    pending.append(run)
+            runs = pending
+        node["counts"] = {"selected_runs": len(runs), "already_ingested": skipped_existing,
+                          "in_progress": skipped_running}
+    tracker.total(3 + NODES_PER_RUN * len(runs))
 
     if not runs:
         output.finish(mode=args.mode, backend=getattr(args, "backend", None), selected=0,
-                      skipped_already_ingested=skipped_existing)
+                      skipped_already_ingested=skipped_existing,
+                      skipped_in_progress=skipped_running)
         return 0
 
     start_date = args.start_date or min(_run_day(run) for run in runs)
     end_date = args.end_date or max(_run_day(run) for run in runs)
+    tracker.dates(start_date, end_date)
     with output.node("N2_resolve_PR_associations") as node:
         pr_by_run = github.resolve_prs(runs, start_date, end_date)
         node["counts"] = {"mapped": len(pr_by_run), "unmapped": len(runs) - len(pr_by_run)}
+    counters["prs_synced"] = len(pr_by_run)
 
     processed = 0
     failed = 0
+    # Counted apart from `failed` for run tracking only. On a normal day most
+    # selected runs carry no PR association at all, and a run without one holds
+    # nothing this schema can store; calling that a failed sync would mark every
+    # tracking row `error`. The per-run records in report.html and
+    # failed_corrupted_workflows.jsonl are unchanged.
+    unmapped = 0
     for raw_run in runs:
         run_id = int(raw_run["id"])
         workflow_file = raw_run.get("_workflow_file") or _workflow_file(raw_run)
@@ -92,6 +193,7 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
                 node["error"] = "No explicit Actions-bot run URL could be associated with a PR"
         if not pr:
             failed += 1
+            unmapped += 1
             output.failure(run_id, workflow_file, "pr_unmapped", "N2_resolve_PR_associations",
                            "No explicit Actions-bot run URL could be associated with a PR")
             output.event("failed", run_id, reason="pr_unmapped")
@@ -356,12 +458,18 @@ def _ingest(args, settings: Settings, output: RunOutput) -> int:
             data.node_results = run_trace
             output.write_workflow_json(run_id, data.json())
         processed += 1
+        counters["runs_synced"] = processed
+        if args.mode == "ingest":
+            counters["tables_synced"] += len(distros)
         output.event("ingested", run_id, backend=args.backend,
                      distros=len(distros), cells=resolved["cells"], jobs=len(used_jobs))
 
+    counters["_failed"] = failed
+    counters["_unmapped"] = unmapped
     output.finish(mode=args.mode, backend=getattr(args, "backend", None),
                   selected=len(runs), processed=processed, failed=failed,
                   skipped_already_ingested=skipped_existing,
+                  skipped_in_progress=skipped_running,
                   lava_workers=settings.lava_workers,
                   lava_log_workers=settings.lava_log_workers)
     return 1 if failed else 0
@@ -475,7 +583,31 @@ def _resolve_cells(distros: list[DistroData], jobs: dict[int, JobData]) -> dict:
 
 def _logs_only(args, settings: Settings, output: RunOutput) -> int:
     store = Store(args.backend, settings)
-    store.ensure_schema(migrate_known_issue=False)
+    store.ensure_schema(allow_migration=False)
+    tracker = tracker_for(store, getattr(args, "sync_tracking", None), output.logger)
+    output.tracker = tracker
+    counters: dict = {"runs_synced": 0, "prs_synced": 0, "tables_synced": 0, "jobs_triaged": 0}
+    tracker.start(args.start_date, args.end_date)
+    try:
+        code = _logs_only_work(args, settings, output, store, tracker, counters)
+    except BaseException as exc:
+        tracker.finish("error", counters, "{}: {}".format(type(exc).__name__, exc))
+        raise
+    written = int(counters.pop("_written", 0))
+    errors = int(counters.pop("_errors", 0))
+    # logs-only writes no workflow_run, pull_request, or distro_table rows, so
+    # the four counters stay at zero; the job tally goes in the step detail
+    # instead of being forced into a column that means something else.
+    tracker.finish("ok" if not errors else "error", counters,
+                   None if not errors else "{} job(s) failed".format(errors),
+                   detail="Qt log backfill complete - {} job(s) written".format(written))
+    return code
+
+
+def _logs_only_work(args, settings: Settings, output: RunOutput, store: Store,
+                    tracker: SyncTracker, counters: dict) -> int:
+    # Three nodes at most in this mode, so progress is coarse by nature.
+    tracker.total(3)
     if args.manifest:
         with output.node("N1_read_JSON_manifest") as node:
             manifest_jobs = _jobs_from_manifest(args.manifest)
@@ -503,6 +635,7 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
                 names[:] = sorted(set(names))
         contexts = store.job_context(list(work))
         node["counts"] = {"jobs_pending": len(work), "runs_selected": len(selected_run_ids)}
+    tracker.dates(args.start_date, args.end_date)
     if not work:
         output.event("no_pending_logs", None)
         output.finish(mode="logs-only", backend=args.backend, jobs=0)
@@ -540,6 +673,8 @@ def _logs_only(args, settings: Settings, output: RunOutput) -> int:
         node["counts"] = {"jobs_selected": len(work), "written": completed, "skipped": skipped,
                           "errors": errors, "logs_skipped_boot_only": skipped_boot_only,
                           "workers": settings.lava_log_workers}
+    counters["_written"] = completed
+    counters["_errors"] = errors
     output.finish(mode="logs-only", backend=args.backend, jobs_selected=len(work),
                   jobs_written=completed, jobs_skipped=skipped, errors=errors,
                   logs_skipped_boot_only=skipped_boot_only,
@@ -630,7 +765,13 @@ def _node(output: RunOutput, run_trace: list[dict], name: str, run_id: int):
 
 
 def _run_day(run: dict) -> str:
-    return str(run.get("created_at", ""))[:10]
+    """The Asia/Kolkata day a run belongs to.
+
+    Only used when no explicit range was given, to label a --workflow-id run in
+    the tracking tables. created_at is UTC, so slicing its first ten characters
+    named the previous day for anything triggered before 05:30 IST.
+    """
+    return ist_day(run.get("created_at"))
 
 
 def _workflow_file(run: dict) -> str:
