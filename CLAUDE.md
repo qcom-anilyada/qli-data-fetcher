@@ -38,10 +38,10 @@ selector combination, with examples. Do not restate it here — read it.
 | `report.py` / `report_html.py` | the report model and its HTML rendering |
 | `parsing.py`, `qtlogs.py`, `models.py` | summary parsing, Qt log rows, dataclasses |
 
-`docs/self-hosted-runner.md` — what must exist outside this repo before the
-scheduled workflow can run. `docs/db-cleanup-date-range.md` — the hand-run MySQL
-purge, deliberately not a tool mode. `.github/workflows/scheduled-ingest.yml` —
-committed **inert**, cron commented out.
+`docs/docker-deployment.md` — the hourly cron container: what must exist
+(`.env`, reachable `DB_HOST`) and the one-time manual run required before
+`CRON_ENABLED=true` starts the schedule. `docs/db-cleanup-date-range.md` — the
+hand-run MySQL purge, deliberately not a tool mode.
 
 ## Invariants that bite
 

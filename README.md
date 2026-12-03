@@ -266,7 +266,7 @@ exit path — success, failure, or crash. Two tables, two audiences:
 | `--sync-tracking` | Table | Who writes it |
 |---|---|---|
 | `manual` | `sync_progress` | A run from somebody's terminal |
-| `scheduled` | `sync_log` | The scheduled GitHub Actions run |
+| `scheduled` | `sync_log` | The scheduled Docker cron run |
 | `auto` (default) | whichever of the two applies | `scheduled` if `GITHUB_ACTIONS=true`, otherwise `manual` |
 | `off` | neither | Nothing is recorded |
 
@@ -303,18 +303,12 @@ mid-run. `cleanup` opens no tracking row at all, and never deletes one.
 
 ## Scheduled ingest
 
-`.github/workflows/scheduled-ingest.yml` runs the fetcher against production
-MySQL on a self-hosted runner, with `workflow_dispatch` inputs for backfills and
-an `on: schedule` cron that ships **commented out**. GitHub-hosted runners
-cannot reach the database host; the GitHub API and LAVA are public, so only the
-database write has to be inside the network.
-
-Three prerequisites — a git remote, a registered runner labelled
-`self-hosted, linux, apt`, and the repository secrets — are in
-[`docs/self-hosted-runner.md`](docs/self-hosted-runner.md). Until they exist the
-workflow file does nothing, which is intentional: pushing this repo must not
-silently start writing production on a timer. Uncomment the cron as its own
-reviewed commit once local runs look right.
+The fetcher runs against production MySQL on an hourly timer from inside a
+Docker container (`Dockerfile`, `docker-compose.yml`, `docker/`), not a
+GitHub-hosted runner — GitHub-hosted compute cannot reach the database host.
+See [`docs/docker-deployment.md`](docs/docker-deployment.md) for build, the
+required one-time manual run before the schedule is enabled, and restart
+behaviour.
 
 ## Writing to the original database
 

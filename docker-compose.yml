@@ -1,0 +1,9 @@
+services:
+  qli-fetcher:
+    build: .
+    env_file: .env
+    environment:
+      CRON_ENABLED: "true"
+    volumes:
+      - ./output:/app/output
+    restart: unless-stopped
