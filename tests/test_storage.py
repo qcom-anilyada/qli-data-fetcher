@@ -61,7 +61,7 @@ class SQLiteStoreTests(unittest.TestCase):
         self.assertEqual(self.store.pending_log_jobs([]), {})
         self.assertEqual(self.store.pending_log_jobs(), {9111: ["boot"]})
 
-    def test_cleanup_preview_is_read_only_and_execution_preserves_references(self):
+    def test_cleanup_preview_deletes_axiom_and_test_analysis_rows_with_their_parents(self):
         self.store.persist_workflow(workflow_data(201, 601, 9201, "shared-device"), {9201: qt_payload(9201)})
         self.store.persist_workflow(workflow_data(202, 601, 9201, "shared-device"))
         self.store.persist_workflow(workflow_data(203, 603, 9202), {9202: qt_payload(9202)})
@@ -73,12 +73,16 @@ class SQLiteStoreTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        preview = self.store.cleanup_preview([201, 202, 203, 204])
-        self.assertEqual(preview["blocked_runs_by_axiom_fk"], [202])
-        self.assertEqual(preview["eligible_run_ids"], [201, 203, 204])
+        # Run 201 is left out of the selection so job 9201 (shared with 202)
+        # stays "shared outside the selection" and is retained.
+        preview = self.store.cleanup_preview([202, 203, 204])
+        self.assertNotIn("blocked_runs_by_axiom_fk", preview)
+        self.assertEqual(preview["eligible_run_ids"], [202, 203, 204])
         retained = {item["job_id"] for item in preview["retained_jobs"]}
-        self.assertEqual(retained, {9201, 9202})
-        self.assertEqual(preview["deletable_job_ids"], [9203])
+        self.assertEqual(retained, {9201})
+        self.assertEqual(preview["deletable_job_ids"], [9202, 9203])
+        self.assertEqual(preview["delete_counts"]["premerge_axiom_result"], 1)
+        self.assertEqual(preview["delete_counts"]["test_analysis"], 1)
 
         conn = sqlite3.connect(self.db_path)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM workflow_run").fetchone()[0], 4)
@@ -86,13 +90,13 @@ class SQLiteStoreTests(unittest.TestCase):
 
         result = self.store.execute_cleanup(preview)
         self.assertTrue(result["deleted"])
-        self.assertEqual(result["retained_blocked_runs"], [202])
+        self.assertNotIn("retained_blocked_runs", result)
         conn = sqlite3.connect(self.db_path)
-        self.assertEqual({row[0] for row in conn.execute("SELECT run_id FROM workflow_run")}, {202})
-        self.assertEqual({row[0] for row in conn.execute("SELECT job_id FROM lava_job")}, {9201, 9202})
+        self.assertEqual({row[0] for row in conn.execute("SELECT run_id FROM workflow_run")}, {201})
+        self.assertEqual({row[0] for row in conn.execute("SELECT job_id FROM lava_job")}, {9201})
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM qt_job_log_status WHERE job_id=9203").fetchone()[0], 0)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM test_analysis WHERE job_id=9202").fetchone()[0], 1)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM premerge_axiom_result WHERE run_id=202").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM test_analysis WHERE job_id=9202").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM premerge_axiom_result WHERE run_id=202").fetchone()[0], 0)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM sync_log").fetchone()[0], 1)
         self.assertEqual({row[0] for row in conn.execute("SELECT pr_number FROM pull_request")}, {601})
         conn.close()

@@ -78,11 +78,14 @@ anything near them.
 8. **`report.py` imports nothing from the package**, on purpose, to stay free of
    an import cycle. It therefore keeps its own `IST` constant. Leave that
    duplication alone.
-9. **Cleanup is conditional.** It touches 10 tables, never
-   `premerge_axiom_result`, `test_analysis`, `sync_log` or `sync_progress`; a
-   single `premerge_axiom_result` row blocks a run entirely; jobs shared with
-   out-of-selection runs are retained; `pull_request` and `target` are deleted
-   only when orphaned.
+9. **Cleanup is conditional.** It touches 12 tables, never `sync_log` or
+   `sync_progress`. `premerge_axiom_result.run_id` and `test_analysis.job_id`
+   are real InnoDB foreign keys (`ON DELETE RESTRICT`) onto `workflow_run` and
+   `lava_job`, so a purged run's `premerge_axiom_result` rows, and a purged
+   job's `test_analysis` rows, are deleted along with their parent — not
+   retained, and not a reason to skip the run/job. Jobs shared with
+   out-of-selection runs are still retained whole; `pull_request` and `target`
+   are deleted only when orphaned.
 
 ## Safety
 

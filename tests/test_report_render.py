@@ -84,7 +84,7 @@ MANIFESTS = {
         "nodes": [
             {"node": "N1_cleanup_dry_run", "run_id": None, "status": "ok",
              "counts": {"workflow_run": 2, "lava_job": 5},
-             "blocked_runs_by_axiom_fk": [111], "retained_jobs": [222, 333],
+             "retained_jobs": [222, 333],
              "duration_seconds": 0.4, "started_at_ist": "2026-11-26T10:00:01+05:30",
              "finished_at_ist": "2026-11-26T10:00:01+05:30"},
             {"node": "N2_execute_confirmed_cleanup", "run_id": None, "status": "ok",

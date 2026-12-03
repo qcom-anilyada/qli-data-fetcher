@@ -734,12 +734,10 @@ def _cleanup(args, settings: Settings, output: RunOutput) -> int:
     with output.node("N1_cleanup_dry_run") as node:
         preview = store.cleanup_preview(run_ids)
         node["counts"] = preview.get("delete_counts", {})
-        node["blocked_runs_by_axiom_fk"] = preview.get("blocked_runs_by_axiom_fk", [])
         node["retained_jobs"] = preview.get("retained_jobs", [])
     output.manifest["cleanup_preview"] = preview
     if not args.confirm_delete:
-        output.event("cleanup_dry_run_only", None, run_ids=run_ids,
-                     blocked_runs=preview.get("blocked_runs_by_axiom_fk", []))
+        output.event("cleanup_dry_run_only", None, run_ids=run_ids)
         output.finish(mode="cleanup", backend=args.backend, executed=False)
         return 0
     with output.node("N2_execute_confirmed_cleanup") as node:

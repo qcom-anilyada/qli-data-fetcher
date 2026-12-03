@@ -617,8 +617,10 @@ class Store:
         the whole table twice for every one of tens of thousands of jobs; a
         single GROUP BY costs one scan no matter how many jobs are involved.
 
-        A job is retained when it also appears under a run outside the deletion
-        set (`outside`), or when test_analysis still references it.
+        A job is retained only when it also appears under a run outside the
+        deletion set (`outside`). test_analysis no longer pins a job alive —
+        its rows are deleted alongside the job to satisfy test_analysis's own
+        FK on lava_job.job_id.
         """
         if not eligible:
             return [], []
@@ -633,21 +635,12 @@ class Store:
             tuple(eligible) * 2,
         )
         touched = {int(row["job_id"]): bool(int(row["outside"])) for row in cur.fetchall()}
-        pinned: set[int] = set()
-        if touched and "test_analysis" in tables:
-            # test_analysis names a few thousand distinct jobs at most, so
-            # reading them once and intersecting in Python is cheaper than
-            # chunked IN(...) lists against an unindexed column.
-            cur.execute("SELECT DISTINCT job_id FROM test_analysis WHERE job_id IS NOT NULL")
-            pinned = {int(row["job_id"]) for row in cur.fetchall()} & set(touched)
         deletable: list[int] = []
         retained: list[dict] = []
         for job_id in sorted(touched):
             shared = touched[job_id]
-            legacy = job_id in pinned
-            if shared or legacy:
-                retained.append({"job_id": job_id, "shared_outside_selection": shared,
-                                 "referenced_by_test_analysis": legacy})
+            if shared:
+                retained.append({"job_id": job_id, "shared_outside_selection": shared})
             else:
                 deletable.append(job_id)
         return deletable, retained
@@ -673,11 +666,10 @@ class Store:
         """Read-only dependency-aware deletion estimate."""
         if not self.cleanup_preflight():
             return {
-                "run_ids": [], "delete_counts": {}, "blocked_runs_by_axiom_fk": [],
-                "retained_jobs": [],
+                "run_ids": [], "delete_counts": {}, "retained_jobs": [],
                 "note": "SQLite destination is missing or has no initialized schema; no rows are available.",
             }
-        empty = {"run_ids": [], "delete_counts": {}, "blocked_runs_by_axiom_fk": [], "retained_jobs": []}
+        empty = {"run_ids": [], "delete_counts": {}, "retained_jobs": []}
         if not run_ids:
             return empty
         p = self.ph
@@ -701,13 +693,7 @@ class Store:
                     "JOIN distro_table dt ON dt.id=tr.distro_table_id "
                     "WHERE dt.run_id IN ({marks}) AND tr.lava_job_id IS NOT NULL",
                     selected, "lava_job_id")))
-                blocked_runs = []
-                if "premerge_axiom_result" in tables:
-                    blocked_runs = sorted(set(self._query_chunked(
-                        cur,
-                        "SELECT DISTINCT run_id FROM premerge_axiom_result WHERE run_id IN ({marks})",
-                        selected, "run_id")))
-                eligible = [rid for rid in selected if rid not in set(blocked_runs)]
+                eligible = selected
                 eligible_dt = sorted(set(self._query_chunked(
                     cur, "SELECT id FROM distro_table WHERE run_id IN ({marks})", eligible, "id")))
                 deletable_jobs, retained_jobs = self._classify_jobs(cur, eligible, tables)
@@ -722,6 +708,10 @@ class Store:
                     "premerge_axiom_result": 0, "test_analysis": 0, "sync_log": 0,
                     "sync_progress": 0,
                 }
+                if "premerge_axiom_result" in tables:
+                    counts["premerge_axiom_result"] = self._count_chunked(
+                        cur, "SELECT COUNT(*) AS n FROM premerge_axiom_result WHERE run_id IN ({marks})",
+                        eligible)
                 if deletable_jobs:
                     suite_ids = sorted(set(self._query_chunked(
                         cur, "SELECT id FROM lava_suite WHERE job_id IN ({marks})", deletable_jobs, "id")))
@@ -732,6 +722,10 @@ class Store:
                         cur, "SELECT COUNT(*) AS n FROM qt_job_log_status WHERE job_id IN ({marks})", deletable_jobs)
                     counts["qt_testcase_log"] = self._count_chunked(
                         cur, "SELECT COUNT(*) AS n FROM qt_testcase_log WHERE job_id IN ({marks})", deletable_jobs)
+                    if "test_analysis" in tables:
+                        counts["test_analysis"] = self._count_chunked(
+                            cur, "SELECT COUNT(*) AS n FROM test_analysis WHERE job_id IN ({marks})",
+                            deletable_jobs)
                 deletable_prs = self._orphan_prs(cur, prs, eligible)
                 target_ids = sorted(set(self._query_chunked(
                     cur, "SELECT DISTINCT target_id FROM test_result WHERE distro_table_id IN ({marks})",
@@ -739,12 +733,12 @@ class Store:
                 counts["pull_request_candidates"] = len(deletable_prs)
                 counts["target_orphans_possible"] = len(target_ids)
                 return {
-                    "run_ids": selected, "blocked_runs_by_axiom_fk": blocked_runs,
+                    "run_ids": selected,
                     "eligible_run_ids": eligible, "candidate_job_ids": job_ids,
                     "deletable_job_ids": deletable_jobs, "retained_jobs": retained_jobs,
                     "pr_numbers": deletable_prs, "target_ids": target_ids,
                     "delete_counts": counts,
-                    "note": "Legacy test_analysis, premerge_axiom_result, sync_log, and sync_progress rows are preserved. Runs with Axiom references are blocked; jobs still referenced by retained runs or test_analysis are retained.",
+                    "note": "premerge_axiom_result rows for purged runs and test_analysis rows for purged jobs are deleted with them, to satisfy their own foreign keys. sync_log and sync_progress are never touched. Jobs still referenced by a run outside this selection are retained.",
                 }
         finally:
             conn.close()
@@ -769,16 +763,7 @@ class Store:
                     conn.rollback()
                     return {"deleted": False, "reason": "selected workflow runs no longer exist"}
                 tables = self._table_names(cur)
-                blocked = []
-                if "premerge_axiom_result" in tables:
-                    blocked = sorted(set(self._query_chunked(
-                        cur, "SELECT DISTINCT run_id FROM premerge_axiom_result WHERE run_id IN ({marks})",
-                        current_ids, "run_id")))
-                run_ids = [rid for rid in current_ids if rid not in set(blocked)]
-                if not run_ids:
-                    conn.rollback()
-                    return {"deleted": False, "reason": "all selected workflow runs are blocked by preserved Axiom references",
-                            "retained_blocked_runs": blocked}
+                run_ids = current_ids
                 # Recompute IDs under the transaction; never rely only on a stale preview.
                 dt_ids = sorted(set(self._query_chunked(
                     cur, "SELECT id FROM distro_table WHERE run_id IN ({marks})", run_ids, "id")))
@@ -789,12 +774,18 @@ class Store:
                 target_ids = sorted(set(self._query_chunked(
                     cur, "SELECT DISTINCT target_id FROM test_result WHERE distro_table_id IN ({marks})",
                     dt_ids, "target_id")))
+                # Delete premerge_axiom_result's referencing rows before workflow_run,
+                # and test_analysis's before lava_job, to satisfy their own FKs.
+                if "premerge_axiom_result" in tables:
+                    self._execute_chunked(cur, "DELETE FROM premerge_axiom_result WHERE run_id IN ({marks})", run_ids)
                 # Clear selected matrix references first in case the production
                 # schema enforces a FK from test_result.lava_job_id to lava_job.
                 self._execute_chunked(cur, "DELETE FROM test_result WHERE distro_table_id IN ({marks})", dt_ids)
                 if safe_jobs:
                     suite_ids = sorted(set(self._query_chunked(
                         cur, "SELECT id FROM lava_suite WHERE job_id IN ({marks})", safe_jobs, "id")))
+                    if "test_analysis" in tables:
+                        self._execute_chunked(cur, "DELETE FROM test_analysis WHERE job_id IN ({marks})", safe_jobs)
                     self._execute_chunked(cur, "DELETE FROM qt_testcase_log WHERE job_id IN ({marks})", safe_jobs)
                     self._execute_chunked(cur, "DELETE FROM qt_job_log_status WHERE job_id IN ({marks})", safe_jobs)
                     self._execute_chunked(cur, "DELETE FROM lava_test_case WHERE suite_id IN ({marks})", suite_ids)
@@ -815,7 +806,6 @@ class Store:
                     target_ids)
             conn.commit()
             return {"deleted": True, "deleted_run_ids": run_ids,
-                    "retained_blocked_runs": sorted(set(blocked) | set(preview.get("blocked_runs_by_axiom_fk", []))),
                     "retained_jobs": retained_jobs,
                     "note": preview.get("note")}
         except Exception:

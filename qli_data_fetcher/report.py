@@ -106,6 +106,8 @@ STEP_PURPOSE = {
 
 COUNT_LABELS = {
     "already_ingested": "already in the destination, skipped",
+    "premerge_axiom_result": "premerge_axiom_result rows deleted",
+    "test_analysis": "test_analysis rows deleted",
     "backend": "destination",
     "candidate_jobs": "extra candidate jobs",
     "cells": "matrix cells",
@@ -165,8 +167,7 @@ COUNT_LABEL_OVERRIDES = {
 
 EXTRA_LABELS = {
     "lava_rpc": "LAVA XML-RPC call counters",
-    "blocked_runs_by_axiom_fk": "runs blocked by premerge_axiom_result references",
-    "retained_jobs": "jobs retained (shared or referenced elsewhere)",
+    "retained_jobs": "jobs retained (shared with a run outside this selection)",
     "result": "cleanup result",
 }
 
@@ -421,12 +422,9 @@ def _decisions(node_name, status, counts, extra):
         say("%d required LAVA job(s) unavailable." % len(required),
             ", ".join(str(j) for j in list(required)[:20]))
 
-    blocked = extra.get("blocked_runs_by_axiom_fk")
-    if isinstance(blocked, (list, tuple)) and blocked:
-        say("%d run(s) cannot be deleted: referenced by premerge_axiom_result." % len(blocked))
     retained = extra.get("retained_jobs")
     if isinstance(retained, (list, tuple)) and retained:
-        say("%d job(s) retained: shared with another workflow or referenced by test_analysis."
+        say("%d job(s) retained: shared with a workflow run outside this selection."
             % len(retained))
     return out
 
@@ -1030,10 +1028,9 @@ def _skipped_rows(events, steps):
                 "step": step["i"],
             })
         for entry in step["extra"]:
-            if entry["key"] in ("blocked_runs_by_axiom_fk", "retained_jobs") and entry["value"]:
+            if entry["key"] == "retained_jobs" and entry["value"]:
                 rows.append({
-                    "kind": "retained by cleanup" if entry["key"] == "retained_jobs"
-                            else "blocked by references",
+                    "kind": "retained by cleanup",
                     "run_id": step["run_id"],
                     "workflow_file": None,
                     "phase": step["node"],
